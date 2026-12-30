@@ -1,0 +1,13 @@
+name: Test
+on: { pull_request: { paths: ["films/**", "scripts/**", "tests/**", ".github/**"] } }
+permissions: { contents: read }
+jobs:
+  scripts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q picosvg==0.23.0 && python3 -m unittest discover -s tests -v
+  film:
+    uses: ./.github/workflows/render.yml
+    with: { job: '{"template":"planet","material":"rock","color":"#ff4f00","back":"#10121a","amount":50,"aspect":"16:9","quality":"draft"}' }

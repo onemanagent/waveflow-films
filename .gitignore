@@ -1,0 +1,4 @@
+bundle/
+work/
+film.*
+__pycache__/

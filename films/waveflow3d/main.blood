@@ -1,0 +1,452 @@
+/// Waveflow 3D templates. One program, four films, chosen with --set template=planet|showroom|swarm|reveal.
+/// The mark comes from logo.svg in the working folder. Every pose depends on time alone, so frames can be
+/// drawn on different machines and joined.
+namespace bloodshot.waveflow3d
+
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+
+priv const LENGTH_S: f32 = 5.0
+priv const FPS: u32 = 24
+
+pub struct Settings {
+    template: str
+    material: str
+    logo: str
+    color: bloodshot.V3
+    back: bloodshot.V3
+    amount: u32
+}
+
+priv fn rgb(c: ui.Color) -> bloodshot.V3 { v(c.r, c.g, c.b) }
+
+priv fn controls(mut p: bloodshot.FilmParams) -> Settings fails { bloodshot.Error } {
+    let template = p.choice(bloodshot.ChoiceParam { name: "template", initial: "planet", choices: ["planet", "showroom", "swarm", "reveal"], help: "Which film" })?
+    let material = p.choice(bloodshot.ChoiceParam {
+        name: "material", initial: "rock"
+        choices: ["rock", "candy", "ice", "gold", "chrome", "clay", "glossy", "beads", "pearl", "metal", "silk", "velvet", "satin"]
+        help: "What the scene is made of. Each template uses three of them."
+    })?
+    let logo = p.text(bloodshot.TextParam { name: "logo", initial: "", max_bytes: 400000, help: "SVG text with filled shapes. The program fills it in from logo.svg." })?
+    let color = p.color(bloodshot.ColorParam { name: "color", initial: ui.Color.srgb(255, 79, 0, 1.0), help: "Color of the mark" })?
+    let back = p.color(bloodshot.ColorParam { name: "back", initial: ui.Color.srgb(16, 18, 26, 1.0), help: "Color of the background" })?
+    let amount = p.integer(bloodshot.IntParam { name: "amount", initial: 50, min: 0, max: 100, help: "Pieces, turn, beads or folds" })?
+    Settings { template, material, logo, color: rgb(color), back: rgb(back), amount: amount.to_u32() }
+}
+
+@derive(Copy)
+priv struct Piece {
+    crust: bloodshot.MeshId
+    core: bloodshot.MeshId
+    home: bloodshot.V3
+    dir: bloodshot.V3
+    axis: bloodshot.V3
+    speed: f32
+    spin: f32
+    pick: u64
+}
+@derive(Copy)
+priv struct Bead { from: bloodshot.V3, to: bloodshot.V3, delay: f32, size: f32, twist: f32 }
+
+pub struct World {
+    priv set: Settings
+    priv mark: bloodshot.MeshId
+    priv card: bloodshot.MeshId
+    priv room: bloodshot.MeshId
+    priv plinth: bloodshot.MeshId
+    priv stars: bloodshot.MeshId
+    priv pieces: Vec<Piece>
+    priv beads: Vec<Bead>
+    priv cloth: Vec<bloodshot.MeshId>
+}
+
+// Mark ------------------------------------------------------------------------------
+
+priv struct Mark { solid: bloodshot.Mesh3D, flat: bloodshot.Mesh3D, w: f32, h: f32 }
+
+/// The SVG's filled shapes, centered and scaled to fit a 1.52 by 0.95 frame.
+priv fn read_mark(text: str, depth: f32) -> Mark fails { bloodshot.Error } {
+    let doc = bloodshot.parse_svg(text)?
+    let raw = doc.to_mesh(bloodshot.SvgMeshOptions { tolerance: 1.0, scale: 1.0 })?
+    if raw.positions.len() < 3 { fail bloodshot.err(bloodshot.ErrorKind.InvalidInput, "logo: the SVG has no filled shapes") }
+    let lo = raw.positions[0]
+    let hi = raw.positions[0]
+    for p in raw.positions { lo = lo.min(p); hi = hi.max(p) }
+    let w = std.f32.max(hi.x - lo.x, 0.000001)
+    let h = std.f32.max(hi.y - lo.y, 0.000001)
+    let k = std.f32.min(1.52 / w, 0.95 / h)
+    let shift = bloodshot.Transform3D.at(v(-0.5 * (lo.x + hi.x) * k, -0.5 * (lo.y + hi.y) * k, 0.0))
+    let fine = (0.0010 / k).to_f64()
+    let solid = bloodshot.Mesh3D {}
+    solid.push_mesh(doc.to_mesh(bloodshot.SvgMeshOptions {
+        tolerance: fine, scale: k
+        extrude: .Some(bloodshot.ExtrudeOptions { depth, bevel: 0.010, bevel_segments: 2u32 })
+    })?, shift)
+    let flat = bloodshot.Mesh3D {}
+    flat.push_mesh(doc.to_mesh(bloodshot.SvgMeshOptions { tolerance: fine, scale: k })?, shift)
+    Mark { solid: move solid, flat: move flat, w: w * k, h: h * k }
+}
+
+// Shared looks ----------------------------------------------------------------------
+
+priv fn painted(c: bloodshot.V3) -> bloodshot.Material3D {
+    bloodshot.Material3D { albedo: c, roughness: 0.34, base_ior: 1.5, clearcoat: 0.8, coat_roughness: 0.12, coat_ior: 1.5 }
+}
+/// Upright and square frames stand further back so the mark keeps its margins.
+priv fn away(stage: bloodshot.Stage) -> f32 {
+    let aspect = stage.canvas.w / stage.canvas.h
+    std.f32.max(1.0, 1.42 / aspect)
+}
+priv fn out3(x: f32) -> f32 { let u = 1.0 - ui.clamp01(x); 1.0 - u * u * u }
+priv fn trace(env: bloodshot.V3, exposure: f32) -> bloodshot.Trace3D {
+    bloodshot.Trace3D {
+        spp: 24u32, bounces: 4u32, sample_key: .Some(77u64), denoise_passes: 3u32, coverage_filter: 0.62
+        environment: env, exposure
+    }
+}
+
+// Planet ----------------------------------------------------------------------------
+
+priv const BLAST: f32 = 1.5
+
+priv fn crust_of(m: str, pick: u64) -> bloodshot.Material3D {
+    if m == "candy" {
+        let c = if pick == 0 { v(0.86, 0.10, 0.30) } else if pick == 1 { v(0.10, 0.62, 0.66) }
+            else if pick == 2 { v(0.92, 0.66, 0.10) } else { v(0.90, 0.84, 0.80) }
+        return bloodshot.Material3D { albedo: c, roughness: 0.35, base_ior: 1.5, clearcoat: 1.0, coat_roughness: 0.06, coat_ior: 1.5 }
+    }
+    if m == "ice" {
+        return bloodshot.Material3D { albedo: v(0.55, 0.78, 0.92), roughness: 0.18, base_ior: 1.31, clearcoat: 0.8, coat_roughness: 0.05, coat_ior: 1.4 }
+    }
+    let g = 0.10 + 0.035 * pick.to_f32()
+    bloodshot.Material3D { albedo: v(g * 1.1, g * 0.92, g * 0.8), roughness: 0.85 }
+}
+priv fn core_of(m: str, heat: f32) -> bloodshot.Material3D {
+    if m == "candy" { return bloodshot.Material3D { albedo: v(0.95, 0.80, 0.74), roughness: 0.5 } }
+    if m == "ice" { return bloodshot.Material3D { albedo: v(0.16, 0.42, 0.72), roughness: 0.3, clearcoat: 0.6, coat_roughness: 0.1, coat_ior: 1.4 } }
+    if heat > 0.02 {
+        return bloodshot.Material3D { albedo: v(0.0, 0.0, 0.0), emission: v(3.4 * heat, 1.0 * heat * heat, 0.16 * heat * heat * heat) }
+    }
+    bloodshot.Material3D { albedo: v(0.10, 0.05, 0.035), roughness: 0.8 }
+}
+/// Pieces that would fly at the lens slide past it, so the mark stays in view.
+priv fn clear_of_lens(d: bloodshot.V3, i: u64) -> bloodshot.V3 {
+    let side = std.f32.sqrt(d.x * d.x + d.y * d.y)
+    if d.z < 0.1 || side > 0.92 { return d }
+    let a = if side > 0.05 { std.f32.atan2(d.y, d.x) } else { i.to_f32() * 2.4 }
+    v(0.94 * std.f32.cos(a), 0.94 * std.f32.sin(a), 0.3)
+}
+priv fn piece_at(p: Piece, t: f32) -> bloodshot.Transform3D {
+    let s = t - BLAST
+    let swell = 0.05 * bloodshot.smoother(ui.clamp01((t - 0.7) / (BLAST - 0.7)))
+    let travel = if s > 0.0 { p.speed * (1.0 - std.f32.exp(-2.6 * s)) / 2.6 + 0.13 * p.speed * s } else { 0.0 }
+    let roll = if s > 0.0 { p.spin * (1.0 - std.f32.exp(-1.6 * s)) / 1.6 + 0.12 * p.spin * s } else { 0.0 }
+    let world = bloodshot.Transform3D {}.rotated_about(v(0.18, 1.0, 0.0), 0.22 * t)
+    world.compose(bloodshot.Transform3D.at(p.home.mul(1.0 + swell).add(p.dir.mul(travel))).rotated_about(p.axis, roll))
+}
+priv fn planet_camera(t: f32, far: f32) -> bloodshot.Camera3D {
+    let u = bloodshot.smoother(ui.clamp01(t / LENGTH_S))
+    let s = t - BLAST
+    let kick = if s > 0.0 { 0.035 * std.f32.exp(-5.0 * s) * std.f32.sin(46.0 * s) } else { 0.0 }
+    let eye = v(-1.5 + 1.75 * u + kick, 0.75 - 0.55 * u + kick * 0.7, 6.3 - 1.5 * u).mul(far)
+    bloodshot.Camera3D.photograph(eye, v(kick, 0.0, 0.0), eye.length(), 0.24, 0.46, 8.0)
+}
+priv fn planet(r: World, t: f32, mut stage: bloodshot.Stage) {
+    let t2 = t + stage.shutter_s
+    let m = r.set.material
+    let s = t - BLAST
+    let build = bloodshot.smoother(ui.clamp01((t - 0.7) / (BLAST - 0.7)))
+    let heat = if s < 0.0 { build } else { std.f32.exp(-2.1 * s) }
+    let flash = if s < 0.0 { 0.25 * build } else { std.f32.exp(-5.0 * s) }
+    let far = away(stage)
+    stage.scene3d.begin_shutter(planet_camera(t, far), planet_camera(t2, far), trace(r.set.back, 1.1))
+    for p in r.pieces {
+        let a = piece_at(p, t)
+        let b = piece_at(p, t2)
+        stage.scene3d.moving_instance(p.crust, a, b, crust_of(m, p.pick))
+        stage.scene3d.moving_instance(p.core, a, b, core_of(m, heat))
+    }
+    if m == "rock" {
+        stage.scene3d.instance(r.stars, bloodshot.Transform3D {}, bloodshot.Material3D { albedo: v(0.0, 0.0, 0.0), emission: v(1.1, 1.2, 1.5) })
+    }
+    // The mark waits inside, turns to face us and settles.
+    let settle = out3(s / 1.5)
+    let size = 0.70 + 0.62 * settle
+    stage.scene3d.instance(r.mark, bloodshot.Transform3D {}.rotated_about(v(0.0, 1.0, 0.0), -1.5 * (1.0 - settle) + 0.05 * s).scaled(size, size, size), painted(r.set.color))
+    let up = v(0.0, 1.0, 0.0)
+    let o = v(0.0, 0.0, 0.0)
+    stage.scene3d.area_light(r.card, v(-3.6, 3.6, 4.2), o, up, 2.6, 2.6, v(190.0, 176.0, 158.0))
+    stage.scene3d.area_light(r.card, v(4.2, 1.2, -2.8), o, up, 1.2, 4.0, v(120.0, 150.0, 215.0))
+    stage.scene3d.area_light(r.card, v(0.8, 2.4, 6.6), o, up, 3.4, 1.6, v(120.0, 112.0, 104.0))
+    stage.scene3d.point_light(r.card, bloodshot.PointLight3D {
+        position: v(0.0, 0.0, 0.9), intensity: v(26.0 * flash, 11.0 * flash, 3.2 * flash), softening2: 0.05, specular_scale: 0.0
+    })
+}
+priv fn planet_pieces(mut g: bloodshot.Geometry3D, amount: u32) -> Vec<Piece> {
+    let broken = bloodshot.VoronoiFracture.from_mesh(bloodshot.Mesh3D.icosphere(1.12, 4u32), bloodshot.VoronoiSolidOptions {
+        count: 40u32 + amount * 18u32 / 10u32, seed: 11u64, cap_subdivisions: 2u32, cap_amplitude: 0.035, cap_frequency: 5.0
+    })
+    let rng = std.rand.seeded(4242u64)
+    let pieces: Vec<Piece> = []
+    for i in 0..broken.shards.len() {
+        let (crust, core) = broken.shards[i].split_meshes()
+        let home = broken.shards[i].centroid
+        let jit = v(rng.unit().to_f32() - 0.5, rng.unit().to_f32() - 0.5, rng.unit().to_f32() - 0.5)
+        let near = ui.clamp01(home.length() / 1.12)
+        if crust.positions.len() == 0 { continue }
+        pieces.push(Piece {
+            crust: g.add(move crust), core: g.add(move core), home
+            dir: clear_of_lens(home.unit().add(jit.mul(0.45)).unit(), i), axis: jit.unit()
+            speed: 3.2 + 3.4 * rng.unit().to_f32() + 1.2 * near, spin: 1.5 + 4.5 * rng.unit().to_f32()
+            pick: i % 4
+        })
+    }
+    pieces
+}
+
+// Showroom --------------------------------------------------------------------------
+
+priv fn show_material(m: str, c: bloodshot.V3) -> bloodshot.Material3D {
+    if m == "gold" { return bloodshot.Material3D { albedo: v(0.95, 0.60, 0.18), metallic: 1.0, roughness: 0.16 } }
+    if m == "chrome" { return bloodshot.Material3D { albedo: v(0.86, 0.87, 0.89), metallic: 1.0, roughness: 0.07 } }
+    if m == "clay" { return bloodshot.Material3D { albedo: c.mul(0.92), roughness: 0.82 } }
+    bloodshot.Material3D { albedo: c, roughness: 0.4, base_ior: 1.5, clearcoat: 1.0, coat_roughness: 0.04, coat_ior: 1.5 }
+}
+priv fn show_camera(t: f32, far: f32) -> bloodshot.Camera3D {
+    let u = bloodshot.smoother(ui.clamp01(t / LENGTH_S))
+    let a = -0.42 + 0.62 * u
+    let d = (4.7 - 0.75 * u) * far
+    let eye = v(d * std.f32.sin(a), 0.62 - 0.30 * u, d * std.f32.cos(a))
+    bloodshot.Camera3D.photograph(eye, v(0.0, -0.10, 0.0), eye.length() - 0.12, 0.24, 0.50, 7.0)
+}
+priv fn showroom(r: World, t: f32, mut stage: bloodshot.Stage) {
+    let t2 = t + stage.shutter_s
+    let far = away(stage)
+    let c = r.set.color
+    let room = r.set.back
+    stage.scene3d.begin_shutter(show_camera(t, far), show_camera(t2, far), trace(room.mul(0.35).add(v(0.03, 0.03, 0.03)), 1.1))
+    let turn = 0.2 + 1.2 * r.set.amount.to_f32() / 100.0
+    let a1 = turn * (bloodshot.smoother(ui.clamp01(t / LENGTH_S)) - 0.72)
+    let a2 = turn * (bloodshot.smoother(ui.clamp01(t2 / LENGTH_S)) - 0.72)
+    let y = v(0.0, 1.0, 0.0)
+    let at = v(0.0, 0.05, 0.0)
+    stage.scene3d.moving_instance(r.mark, bloodshot.Transform3D.at(at).rotated_about(y, a1), bloodshot.Transform3D.at(at).rotated_about(y, a2), show_material(r.set.material, c))
+    stage.scene3d.instance(r.plinth, bloodshot.Transform3D.at(v(0.0, -0.60, 0.0)), bloodshot.Material3D { albedo: room.mul(0.8).add(v(0.04, 0.04, 0.04)), roughness: 0.45, clearcoat: 0.3, coat_roughness: 0.2 })
+    stage.scene3d.instance(r.room, bloodshot.Transform3D.at(v(0.0, -0.72, 0.0)), bloodshot.Material3D { albedo: room, roughness: 0.75 })
+    // A long soft light slides over the mark, so its edge keeps moving.
+    let slide = -3.6 + 7.2 * bloodshot.smoother(ui.clamp01(t / LENGTH_S))
+    let o = v(0.0, 0.0, 0.0)
+    stage.scene3d.area_light(r.card, v(slide, 3.4, 2.6), o, y, 0.9, 3.6, v(210.0, 200.0, 186.0))
+    stage.scene3d.area_light(r.card, v(-3.9, 1.5, 1.2), o, y, 1.1, 3.2, v(95.0, 100.0, 112.0))
+    stage.scene3d.area_light(r.card, v(3.6, 2.2, -1.6), o, y, 1.0, 3.2, v(150.0, 140.0, 126.0))
+    stage.scene3d.area_light(r.card, v(0.6, 1.4, 6.4), o, y, 4.2, 2.0, v(52.0, 50.0, 48.0))
+}
+
+// Swarm -----------------------------------------------------------------------------
+
+priv fn bead_at(b: Bead, t: f32) -> bloodshot.V3 {
+    let u = ui.clamp01((t - b.delay) / 1.7)
+    let e = bloodshot.smoother(u)
+    let far = 1.0 - e
+    // Fall in along a curl that closes as the bead lands.
+    let a = b.twist * far
+    let p = b.to.add(b.from.sub(b.to).mul(far))
+    let c = std.f32.cos(a)
+    let s = std.f32.sin(a)
+    let bob = 0.010 * std.f32.sin(2.2 * t + 40.0 * b.delay)
+    v(p.x * c - p.y * s, p.x * s + p.y * c, p.z + bob)
+}
+priv fn swarm_beads(flat: bloodshot.Mesh3D, amount: u32) -> Vec<Bead> {
+    let rng = std.rand.seeded(97u64)
+    // Pick triangles by area so the mark fills evenly.
+    let sums: Vec<f32> = []
+    let total: f32 = 0.0
+    let nt = flat.indices.len() / 3
+    for i in 0..nt {
+        let a = flat.positions[flat.indices[3 * i].to_u64()]
+        let b = flat.positions[flat.indices[3 * i + 1].to_u64()]
+        let c = flat.positions[flat.indices[3 * i + 2].to_u64()]
+        total += 0.5 * b.sub(a).cross(c.sub(a)).length()
+        sums.push(total)
+    }
+    let count = 1800 + amount.to_u64() * 60
+    let radius = 0.62 * std.f32.sqrt(total / count.to_f32())
+    let beads = Vec.with_capacity<Bead>(count)
+    for _i in 0..count {
+        let want = rng.unit().to_f32() * total
+        let lo: u64 = 0
+        let hi = nt - 1
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if sums[mid] < want { lo = mid + 1 } else { hi = mid }
+        }
+        let a = flat.positions[flat.indices[3 * lo].to_u64()]
+        let b = flat.positions[flat.indices[3 * lo + 1].to_u64()]
+        let c = flat.positions[flat.indices[3 * lo + 2].to_u64()]
+        let p = rng.unit().to_f32()
+        let q = rng.unit().to_f32()
+        let (p1, q1) = if p + q > 1.0 { (1.0 - p, 1.0 - q) } else { (p, q) }
+        let to = a.add(b.sub(a).mul(p1)).add(c.sub(a).mul(q1)).mul(1.32).add(v(0.0, 0.0, 0.16 * (rng.unit().to_f32() - 0.5)))
+        let way = rng.unit().to_f32() * std.f32.TAU
+        let reach = 1.5 + 3.0 * rng.unit().to_f32()
+        beads.push(Bead {
+            to, from: v(reach * std.f32.cos(way), 0.7 * reach * std.f32.sin(way), 3.0 * (rng.unit().to_f32() - 0.65))
+            delay: 0.7 * ui.clamp01(0.5 + 0.38 * to.x) + 0.3 * rng.unit().to_f32()
+            size: radius * 1.32 * (0.72 + 0.5 * rng.unit().to_f32()), twist: 1.1 + 1.3 * rng.unit().to_f32()
+        })
+    }
+    beads
+}
+priv fn swarm_camera(t: f32, far: f32) -> bloodshot.Camera3D {
+    let u = bloodshot.smoother(ui.clamp01(t / LENGTH_S))
+    let a = 0.46 - 0.52 * u
+    let d = (5.4 - 0.7 * u) * far
+    let eye = v(d * std.f32.sin(a), 0.5 - 0.35 * u, d * std.f32.cos(a))
+    bloodshot.Camera3D.photograph(eye, v(0.0, 0.0, 0.0), eye.length(), 0.24, 0.48, 7.0)
+}
+priv fn swarm(r: World, t: f32, mut stage: bloodshot.Stage) {
+    let far = away(stage)
+    let t2 = t + stage.shutter_s
+    stage.scene3d.begin_shutter(swarm_camera(t, far), swarm_camera(t2, far), trace(r.set.back, 1.1))
+    let drops = Vec.with_capacity<bloodshot.Droplet>(r.beads.len())
+    for i in 0..r.beads.len() {
+        let b = r.beads[i]
+        let p = bead_at(b, t)
+        let q = bead_at(b, t2)
+        let shade = 0.78 + 0.22 * ((i * 37) % 100).to_f32() / 100.0
+        drops.push(bloodshot.Droplet { position: p.lerp(q, 0.5), radius: b.size, velocity: q.sub(p), axis: .Some(v(0.0, 1.0, 0.0)), tint: v(shade, shade, shade) })
+    }
+    let m = r.set.material
+    let c = r.set.color
+    let look = if m == "metal" { bloodshot.Material3D { albedo: c.mul(0.8).add(v(0.16, 0.16, 0.16)), metallic: 1.0, roughness: 0.18 } }
+        else if m == "pearl" { bloodshot.Material3D { albedo: c.mul(0.35).add(v(0.6, 0.58, 0.56)), roughness: 0.3, clearcoat: 1.0, coat_roughness: 0.08, coat_ior: 1.6 } }
+        else { bloodshot.Material3D { albedo: c, roughness: 0.4, clearcoat: 0.9, coat_roughness: 0.08, coat_ior: 1.5 } }
+    stage.scene3d.sphere_cloud(bloodshot.SphereCloud3D.from_droplets(drops.view_of()), bloodshot.Transform3D {}, look)
+    let up = v(0.0, 1.0, 0.0)
+    let o = v(0.0, 0.0, 0.0)
+    stage.scene3d.area_light(r.card, v(-3.2, 3.8, 4.0), o, up, 2.8, 2.8, v(200.0, 188.0, 170.0))
+    stage.scene3d.area_light(r.card, v(4.0, 0.8, -2.4), o, up, 1.3, 4.0, v(120.0, 145.0, 205.0))
+    stage.scene3d.area_light(r.card, v(1.0, 1.4, 6.6), o, up, 3.4, 2.0, v(80.0, 76.0, 72.0))
+}
+
+// Reveal ----------------------------------------------------------------------------
+
+/// A sheet lies over the mark, then two hands lift it away. One mesh for each frame.
+priv fn reveal_cloth(mut g: bloodshot.Geometry3D, w: f32, h: f32, amount: u32) -> Vec<bloodshot.MeshId> {
+    let world = bloodshot.XpbdWorld.new(bloodshot.XpbdConfig { substeps: 14u32, damping: 0.25, seed: 5u64 })
+    let _ = world.push_collider(bloodshot.XpbdCollider {
+        shape: .Box { half: v(0.5 * w + 0.02, 0.5 * h + 0.01, 0.17) }, position: v(0.0, 0.0, 0.0), friction: 0.12, static_friction: 0.14
+    })
+    let _ = world.push_collider(bloodshot.XpbdCollider { shape: .Plane { normal: v(0.0, 1.0, 0.0), offset: -0.70 }, friction: 0.3 })
+    let cols: u32 = 64
+    let rows: u32 = 56
+    let mat = bloodshot.ClothMaterial { bend_compliance: 40.0 + 6.0 * amount.to_f32(), ..bloodshot.ClothMaterial.silk() }
+    let body = world.add_cloth_grid(bloodshot.ClothGridSpec { center: v(0.0, 0.5 * h + 0.12, 0.0), width: w + 0.55, depth: 2.0 * h + 0.75, cols, rows }, mat)
+    let ids: Vec<bloodshot.MeshId> = []
+    // Let it settle before the film begins.
+    for _i in 0..60 { let _ = world.step(1.0 / 48.0) }
+    let left = body.first_vertex + (rows / 2) * (cols + 1) + 6
+    let right = body.first_vertex + (rows / 2) * (cols + 1) + cols - 6
+    let at_l = world.particles[left.to_u64()].pos
+    let at_r = world.particles[right.to_u64()].pos
+    for f in 0..(LENGTH_S * FPS.to_f32()).to_u64() + 1 {
+        let t = f.to_f32() / FPS.to_f32()
+        if t > 0.9 {
+            let u = ui.clamp01((t - 0.9) / 1.5)
+            let rise = v(0.0, 2.9 * u * u * (3.0 - 2.0 * u), -0.9 * u * u)
+            world.set_pin_target(left, at_l.add(rise))
+            world.set_pin_target(right, at_r.add(rise.mul(1.04)))
+        }
+        let _ = world.step(1.0 / FPS.to_f32())
+        ids.push(g.add(world.to_mesh(body)))
+    }
+    ids
+}
+priv fn reveal(r: World, t: f32, frame: u64, mut stage: bloodshot.Stage) {
+    let far = away(stage)
+    let t2 = t + stage.shutter_s
+    let room = r.set.back
+    stage.scene3d.begin_shutter(show_camera(t, far), show_camera(t2, far), trace(room.mul(0.35).add(v(0.03, 0.03, 0.03)), 1.1))
+    let y = v(0.0, 1.0, 0.0)
+    stage.scene3d.instance(r.mark, bloodshot.Transform3D {}, painted(r.set.color))
+    stage.scene3d.instance(r.plinth, bloodshot.Transform3D.at(v(0.0, -0.60, 0.0)), bloodshot.Material3D { albedo: room.mul(0.8).add(v(0.04, 0.04, 0.04)), roughness: 0.45 })
+    stage.scene3d.instance(r.room, bloodshot.Transform3D.at(v(0.0, -0.72, 0.0)), bloodshot.Material3D { albedo: room, roughness: 0.75 })
+    if t < 2.7 && frame < r.cloth.len() {
+        let c = r.set.color
+        let m = r.set.material
+        let look = if m == "velvet" { bloodshot.Material3D { albedo: c.mul(0.5), roughness: 0.95 } }
+            else if m == "silk" { bloodshot.Material3D { albedo: v(0.82, 0.78, 0.72), roughness: 0.36, base_ior: 1.5 } }
+            else { bloodshot.Material3D { albedo: c.mul(0.75).add(v(0.03, 0.03, 0.03)), roughness: 0.30, base_ior: 1.6 } }
+        stage.scene3d.instance(r.cloth[frame], bloodshot.Transform3D {}, look)
+    }
+    let o = v(0.0, 0.0, 0.0)
+    stage.scene3d.area_light(r.card, v(-2.8, 3.6, 2.8), o, y, 1.4, 3.0, v(230.0, 218.0, 200.0))
+    stage.scene3d.area_light(r.card, v(3.8, 1.8, -1.4), o, y, 1.0, 3.2, v(160.0, 155.0, 150.0))
+    stage.scene3d.area_light(r.card, v(0.6, 1.4, 6.4), o, y, 4.2, 2.0, v(60.0, 58.0, 55.0))
+}
+
+// Film ------------------------------------------------------------------------------
+
+impl bloodshot.Painter for World {
+    fn draw(r: World, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v0: ui.View<bloodshot.PreviewMsg>) {
+        v0.stack("scene", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v =>
+            let t = bloodshot.secs(sample.t_ns)
+            let which = r.set.template
+            if which == "showroom" { showroom(r, t, mut stage) }
+            else if which == "swarm" { swarm(r, t, mut stage) }
+            else if which == "reveal" { reveal(r, t, (t * FPS.to_f32() + 0.01).to_u64(), mut stage) }
+            else { planet(r, t, mut stage) }
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+                log_contrast: 1.05, bloom_threshold: 1.2, bloom_intensity: 0.08, bloom_radius_px: 26.0, vignette: 0.18
+            })
+        }
+    }
+}
+
+priv fn film(s: Settings) -> bloodshot.Scene<World> fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let mark = read_mark(s.logo, if s.template == "showroom" { 0.30 } else { 0.22 })?
+    let pieces: Vec<Piece> = if s.template == "planet" { planet_pieces(mut g, s.amount) } else { [] }
+    let beads: Vec<Bead> = if s.template == "swarm" { swarm_beads(mark.flat, s.amount) } else { [] }
+    let cloth: Vec<bloodshot.MeshId> = if s.template == "reveal" { reveal_cloth(mut g, mark.w, mark.h, s.amount) } else { [] }
+    let rng = std.rand.seeded(8u64)
+    let stars = bloodshot.Mesh3D {}
+    for _i in 0..260 {
+        let dot = 0.012 + 0.022 * rng.unit().to_f32()
+        let at = v(26.0 * (rng.unit().to_f32() - 0.5), 15.0 * (rng.unit().to_f32() - 0.5), -11.0 - 4.0 * rng.unit().to_f32())
+        stars.push_mesh(bloodshot.Mesh3D.octahedron(dot), bloodshot.Transform3D.at(at))
+    }
+    let world = World {
+        set: s.clone(), mark: g.add(mark.solid.clone()), card: g.add(bloodshot.Mesh3D.panel()), stars: g.add(move stars)
+        room: g.add(bloodshot.Mesh3D.cyclorama(40.0, 14.0, -7.0, 3.6, 16.0))
+        plinth: g.add(bloodshot.Mesh3D.slab_segs(v(2.3, 0.22, 1.1), 0.05, 4))
+        pieces: move pieces, beads: move beads, cloth: move cloth
+    }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Start")
+    seq.seek(bloodshot.ms(3000))
+    let _ = seq.beat("Mark")
+    seq.seek(bloodshot.ms(5000))
+    let hd = bloodshot.CanvasSpec.hd1080p60()
+    bloodshot.Scene<World> {
+        title: "Waveflow 3D", duration_ns: bloodshot.ms(5000), rig: move world, geometry: move g
+        spec: bloodshot.CanvasSpec { fps: bloodshot.Fps(24u32), ..hd }, tl: seq.compile_timeline()?, audio: []
+    }
+}
+
+priv fn bind_controls(mut p: bloodshot.FilmParams) -> Result<Settings, bloodshot.Error> {
+    try { .Ok(controls(mut p)?) } catch { e => .Err(e) }
+}
+
+priv fn build_film(s: Settings) -> Result<bloodshot.Scene<World>, bloodshot.Error> {
+    try { .Ok(film(s)?) } catch { e => .Err(e) }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        let args = std.os.args()
+        let text = std.sys.Fs.read_text("logo.svg") catch { _ => "" }
+        args.push("--set")
+        args.push("logo=$text")
+        bloodshot.run_parametric_cli(args, bind_controls, build_film)
+    }
+}

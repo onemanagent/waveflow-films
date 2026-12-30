@@ -1,0 +1,114 @@
+name: Render
+run-name: ${{ inputs.name || 'Render' }}
+on:
+  workflow_dispatch:
+    inputs:
+      name: { description: "Shown in the list of runs", type: string, default: "Render" }
+      job: { description: "JSON, see scripts/job.py", type: string, required: true }
+      token: { description: "One-time key for the callback", type: string, default: "" }
+  workflow_call:
+    inputs:
+      name: { type: string, default: "Render" }
+      job: { type: string, required: true }
+permissions:
+  contents: read
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      job: ${{ steps.job.outputs.job }}
+      parts: ${{ steps.job.outputs.parts }}
+      key: ${{ steps.key.outputs.key }}
+    steps:
+      - uses: actions/checkout@v4
+      - &token
+        name: Read the one-time key
+        # Read from the event file: an env or a with line would print it before it is masked.
+        run: |
+          t=$(jq -r '.inputs.token // ""' "$GITHUB_EVENT_PATH")
+          if [ -n "$t" ]; then echo "::add-mask::$t"; (umask 077; printf 'x-waveflow-job: %s' "$t" > "$RUNNER_TEMP/token"); fi
+      - id: job
+        env: { JOB: "${{ inputs.job }}" }
+        run: |
+          j=$(python3 -I scripts/job.py "$JOB")
+          echo "job=$j" >> "$GITHUB_OUTPUT"
+          echo "parts=$(jq -c .parts <<<"$j")" >> "$GITHUB_OUTPUT"
+      - name: Get the logo
+        env: { JOB: "${{ steps.job.outputs.job }}" }
+        run: |
+          mkdir -p work; cb=$(jq -r .callback <<<"$JOB")
+          if [ -n "$cb" ]; then curl -fsS --retry 3 -m 30 --max-filesize 250000 -H "@$RUNNER_TEMP/token" "$cb/logo" -o work/raw.svg; else cp films/waveflow3d/logo.svg work/raw.svg; fi
+          pip install -q --disable-pip-version-check picosvg==0.23.0
+          if ! python3 scripts/clean_logo.py work/raw.svg work/logo.svg 2> work/why; then
+            cat work/why
+            jq -n --arg m "$(tail -1 work/why)" '{message:$m}' > work/failed
+            [ -z "$cb" ] || curl -fsS -m 20 -H "@$RUNNER_TEMP/token" -H 'content-type: application/json' --data @work/failed "$cb/failed"
+            exit 1
+          fi
+          bash scripts/seal.sh close "$RUNNER_TEMP/token" work/logo.svg
+      - uses: actions/upload-artifact@v4
+        with: { name: logo, path: work/logo.svg, retention-days: 1 }
+      - id: key
+        run: echo "key=bundle-${{ hashFiles('films/waveflow3d/main.blood', 'scripts/build.sh', 'scripts/pack.sh') }}" >> "$GITHUB_OUTPUT"
+      - id: cache
+        uses: actions/cache@v4
+        with: { path: bundle, key: "${{ steps.key.outputs.key }}" }
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: bash scripts/build.sh "$RUNNER_TEMP/build"
+  draw:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      matrix: { part: "${{ fromJSON(needs.prepare.outputs.parts) }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - *token
+      - uses: actions/cache/restore@v4
+        with: { path: bundle, key: "${{ needs.prepare.outputs.key }}", fail-on-cache-miss: true }
+      - uses: actions/download-artifact@v4
+        with: { name: logo, path: work }
+      - env: { JOB: "${{ needs.prepare.outputs.job }}" }
+        run: |
+          bash scripts/seal.sh open "$RUNNER_TEMP/token" work/logo.svg
+          bash scripts/draw.sh "$JOB" ${{ matrix.part[0] }} ${{ matrix.part[1] }} ${{ matrix.part[2] }} work/logo.svg work/part-${{ matrix.part[0] }}.mp4 "$RUNNER_TEMP/token"
+          bash scripts/seal.sh close "$RUNNER_TEMP/token" work/part-${{ matrix.part[0] }}.mp4
+      - uses: actions/upload-artifact@v4
+        with: { name: "part-${{ matrix.part[0] }}", path: "work/part-${{ matrix.part[0] }}.mp4", retention-days: 1, compression-level: 0 }
+  join:
+    needs: [prepare, draw]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - *token
+      - uses: actions/cache/restore@v4
+        with: { path: bundle, key: "${{ needs.prepare.outputs.key }}", fail-on-cache-miss: true }
+      - uses: actions/download-artifact@v4
+        with: { pattern: part-*, path: work, merge-multiple: true }
+      - run: |
+          bash scripts/seal.sh open "$RUNNER_TEMP/token" work/part-*.mp4
+          bash scripts/join.sh work film.mp4
+      - name: Send the film to Waveflow
+        env: { JOB: "${{ needs.prepare.outputs.job }}" }
+        run: |
+          cb=$(jq -r .callback <<<"$JOB")
+          [ -n "$cb" ] || exit 0
+          curl -fsS --retry 3 -m 60 -X PUT -H "@$RUNNER_TEMP/token" -H 'content-type: image/jpeg' --data-binary @film.jpg "$cb/poster"
+          curl -fsS --retry 3 -m 120 -X PUT -H "@$RUNNER_TEMP/token" -H 'content-type: video/mp4' --data-binary @film.mp4 "$cb/video"
+      # Only for runs started by hand. A film for the app goes to the app alone.
+      - if: fromJSON(needs.prepare.outputs.job).callback == ''
+        uses: actions/upload-artifact@v4
+        with: { name: film, path: film.mp4, retention-days: 3, compression-level: 0 }
+  report:
+    needs: [prepare, draw, join]
+    if: failure() && needs.prepare.outputs.job
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - *token
+      - env: { JOB: "${{ needs.prepare.outputs.job }}" }
+        run: |
+          cb=$(jq -r .callback <<<"$JOB")
+          [ -z "$cb" ] || curl -fsS -m 20 -H "@$RUNNER_TEMP/token" -H 'content-type: application/json' --data '{"message":"the film could not be drawn"}' "$cb/failed" || true
