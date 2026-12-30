@@ -5,7 +5,7 @@ here="$(cd "$(dirname "$0")/.." && pwd)"
 job="$1" part="$2" from="$3" to="$4" logo="$(realpath "$5")" out="$(realpath -m "$6")" token="${7:-}"
 v() { jq -r ".$1" <<<"$job"; }
 run="$(mktemp -d)"; cp "$logo" "$run/logo.svg"; cd "$run"
-export LD_LIBRARY_PATH="$here/bundle/lib" VK_DRIVER_FILES="$here/bundle/lvp.json" BLOODSHOT_TRACE=cpu BLOODSHOT_SPP="$(v spp)"
+export PATH="$here/bundle:$PATH" LD_LIBRARY_PATH="$here/bundle/lib" VK_DRIVER_FILES="$here/bundle/lvp.json" BLOODSHOT_TRACE=cpu BLOODSHOT_SPP="$(v spp)"
 "$here/bundle/waveflow3d" -o "$out" --size "$(v size)" --scale 1 --from "f$from" --to "f$to" \
   --set "template=$(v template)" --set "material=$(v material)" --set "color=$(v color)" --set "back=$(v back)" --set "amount=$(v amount)" >log 2>&1 &
 pid=$!
