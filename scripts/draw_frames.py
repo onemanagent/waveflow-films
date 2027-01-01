@@ -13,7 +13,8 @@ frames = range(int(a), int(b))
 with tempfile.TemporaryDirectory() as t:
     run = pathlib.Path(t); (run / "guides").mkdir(); (run / "frames").mkdir()
     env = dict(os.environ, PATH=f"{bundle}:{os.environ['PATH']}", LD_LIBRARY_PATH=str(bundle / "lib"), VK_DRIVER_FILES=str(bundle / "lvp.json"),
-               BLOODSHOT_TRACE="cpu", BLOODSHOT_SPP=spp, BLOODSHOT_AOV_DIR=str(run / "guides"), BLOODSHOT_AOV="albedo,normal,matte")
+               BLOODSHOT_TRACE="cpu", BLOODSHOT_SPP=spp, BLOODSHOT_AOV_DIR=str(run / "guides"), BLOODSHOT_AOV="albedo,normal,matte",
+               FILM_MATERIALS=str(here / "films" / film / "materiales"))
     subprocess.run([str(bundle / film), "--stills", "frames", "--at", ",".join(f"f{i}" for i in frames), "--size", size, "--scale", "1",
                     *[x for s in sys.argv[7:] for x in ("--set", s)]], check=True, cwd=run, env=env)
     w, h = map(int, size.split("x"))

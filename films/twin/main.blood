@@ -1,0 +1,928 @@
+/// Waveflow test: a 1960s café racer of our own design, made with the sheet-and-check process.
+/// The machine stands still, the camera and lights go around it; the tank and seat unit lift off.
+namespace bloodshot.twin
+// Shared modelling kit: every mesh belongs to a named part, and parts are laid on each other, not guessed.
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+priv fn mixv(a: bloodshot.V3, b: bloodshot.V3, t: f32) -> bloodshot.V3 { a.add(b.sub(a).mul(t)) }
+priv fn mixf(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+priv fn ease(x: f32) -> f32 { bloodshot.smoother(ui.clamp01(x)) }
+priv fn part(t: f32, a: f32, b: f32) -> f32 { ease((t * 24.0 - a) / (b - a)) }
+priv fn pf(r: f32, y: f32) -> bloodshot.Profile3D { bloodshot.profile3d(r, y) }
+priv const ZUP: bloodshot.V3 = bloodshot.V3 { x: 0.0, y: 0.0, z: 1.0 }
+
+@derive(Copy)
+priv struct Item { mesh: bloodshot.MeshId, at: bloodshot.Transform3D, look: Look, part: u32 }
+priv struct Kit { items: Vec<Item>, now: u32 }
+priv fn put(mut k: Kit, mut g: bloodshot.Geometry3D, move m: bloodshot.Mesh3D, l: Look) { k.items.push(Item { mesh: g.add(move m), at: bloodshot.Transform3D {}, look: l, part: k.now }) }
+priv fn put_at(mut k: Kit, mut g: bloodshot.Geometry3D, move m: bloodshot.Mesh3D, at: bloodshot.Transform3D, l: Look) { k.items.push(Item { mesh: g.add(move m), at, look: l, part: k.now }) }
+priv fn again(mut k: Kit, mesh: bloodshot.MeshId, at: bloodshot.Transform3D, l: Look) { k.items.push(Item { mesh, at, look: l, part: k.now }) }
+
+/// A smooth line through points.
+priv fn curve(c: [bloodshot.V3], n: u64) -> Vec<bloodshot.V3> {
+    let out: Vec<bloodshot.V3> = []
+    let m = c.len - 1
+    for i in 0..n + 1 {
+        let f = i.to_f32() / n.to_f32() * m.to_f32()
+        let k = std.num.min<u64>(f.to_u64(), m - 1)
+        let u = f - k.to_f32()
+        let p1 = c[k]
+        let p2 = c[k + 1]
+        let p0 = if k == 0 { p1.mul(2.0).sub(p2) } else { c[k - 1] }
+        let p3 = if k + 2 > m { p2.mul(2.0).sub(p1) } else { c[k + 2] }
+        let b = p2.sub(p0).mul(u)
+        let d = p0.mul(2.0).sub(p1.mul(5.0)).add(p2.mul(4.0)).sub(p3).mul(u * u)
+        let e = p1.mul(3.0).sub(p0).sub(p2.mul(3.0)).add(p3).mul(u * u * u)
+        out.push(p1.mul(2.0).add(b).add(d).add(e).mul(0.5))
+    }
+    out
+}
+/// A round tube with closed ends; `taper` is the radius at each end.
+priv fn tube2(c: [bloodshot.V3], r0: f32, r1: f32, n: u64) -> bloodshot.Mesh3D {
+    let p = curve(c, n)
+    let rings: Vec<Vec<bloodshot.V3>> = []
+    let side = ZUP
+    for i in 0..p.len() {
+        let t = (if i + 1 < p.len() { p[i + 1] } else { p[i] }).sub(if i > 0 { p[i - 1] } else { p[i] }).unit()
+        let w = side.sub(t.mul(side.dot(t)))
+        side = if w.length() > 0.05 { w.unit() } else { v(1.0, 0.0, 0.0).sub(t.mul(t.x)).unit() }
+        let up = side.cross(t)
+        let r = mixf(r0, r1, i.to_f32() / (p.len() - 1).to_f32())
+        let ring: Vec<bloodshot.V3> = []
+        for j in 0..20 {
+            let a = j.to_f32() / 20.0 * std.f32.TAU
+            ring.push(p[i].add(side.mul(r * std.f32.cos(a))).add(up.mul(r * std.f32.sin(a))))
+        }
+        rings.push(move ring)
+    }
+    bloodshot.mesh_loft(rings.view_of(), bloodshot.LoftSpec { cap: true })
+}
+priv fn tube(c: [bloodshot.V3], r: f32, n: u64) -> bloodshot.Mesh3D { tube2(c, r, r, n) }
+/// A turned part that runs from a to b; the profile's height is measured from a.
+priv fn turned(path: [bloodshot.Profile3D], a: bloodshot.V3, dir: bloodshot.V3, n: u64) -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D.lathe(path, n)
+    bloodshot.mesh_transform(mut m, bloodshot.Transform3D.align_y(a, dir))
+    m
+}
+priv fn rod(a: bloodshot.V3, b: bloodshot.V3, r: f32, bevel: f32) -> bloodshot.Mesh3D {
+    let h = b.sub(a).length()
+    turned([pf(0.0, 0.0), pf(r - bevel, 0.0), pf(r, bevel), pf(r, h - bevel), pf(r - bevel, h), pf(0.0, h)], a, b.sub(a), 40)
+}
+priv fn box(w: f32, h: f32, d: f32, b: f32) -> bloodshot.Mesh3D { bloodshot.Mesh3D.slab_segs(v(w, h, d), b, 5) }
+priv fn spot(p: bloodshot.V3) -> bloodshot.Transform3D { bloodshot.Transform3D.at(p) }
+priv fn tilt(p: bloodshot.V3, a: f32) -> bloodshot.Transform3D { bloodshot.Transform3D.at(p).rotated_about(ZUP, a) }
+
+/// Cross sections along X: top, bottom, half width, squareness. The same numbers give the skin and what lies on it.
+@derive(Copy)
+priv struct Cut { x: f32, top: f32, low: f32, w: f32, sq: f32 }
+priv fn smooth_cuts(cuts: [Cut], n: u64) -> Vec<Cut> {
+    let ka: Vec<bloodshot.V3> = []
+    let kb: Vec<bloodshot.V3> = []
+    for c in cuts { ka.push(v(c.x, c.top, c.low)); kb.push(v(c.w, c.sq, 0.0)) }
+    let a = curve(ka.view_of(), n)
+    let b = curve(kb.view_of(), n)
+    let out: Vec<Cut> = []
+    for i in 0..a.len() { out.push(Cut { x: a[i].x, top: a[i].y, low: a[i].z, w: std.f32.max(b[i].x, 0.001), sq: std.f32.max(b[i].y, 1.6) }) }
+    out
+}
+priv fn skin(c: [Cut], tuck: f32, m: u64) -> bloodshot.Mesh3D {
+    let rings: Vec<Vec<bloodshot.V3>> = []
+    for q in c {
+        let ring: Vec<bloodshot.V3> = []
+        let cy = 0.5 * (q.top + q.low)
+        let hy = std.f32.max(0.5 * (q.top - q.low), 0.001)
+        let e = 2.0 / q.sq
+        for j in 0..m {
+            let a = j.to_f32() / m.to_f32() * std.f32.TAU
+            let cs = std.f32.cos(a)
+            let sn = std.f32.sin(a)
+            let x = std.f32.pow(std.f32.abs(cs), e) * (if cs < 0.0 { -1.0 } else { 1.0 })
+            let y = std.f32.pow(std.f32.abs(sn), e) * (if sn < 0.0 { -1.0 } else { 1.0 })
+            ring.push(v(q.x, cy + hy * y, q.w * x * (1.0 - tuck * ui.clamp01(-y))))
+        }
+        rings.push(move ring)
+    }
+    bloodshot.mesh_loft(rings.view_of(), bloodshot.LoftSpec { cap: true })
+}
+priv fn cut_at(c: [Cut], x: f32) -> Cut {
+    for i in 0..c.len - 1 {
+        let a = c[i]
+        let b = c[i + 1]
+        if (x - a.x) * (x - b.x) <= 0.0 && std.f32.abs(b.x - a.x) > 1.0e-7 {
+            let u = (x - a.x) / (b.x - a.x)
+            return Cut { x, top: mixf(a.top, b.top, u), low: mixf(a.low, b.low, u), w: mixf(a.w, b.w, u), sq: mixf(a.sq, b.sq, u) }
+        }
+    }
+    c[if std.f32.abs(x - c[0].x) < std.f32.abs(x - c[c.len - 1].x) { 0 } else { c.len - 1 }]
+}
+/// Height of the skin at (x, z).
+priv fn top_at(c: [Cut], x: f32, z: f32) -> f32 {
+    let q = cut_at(c, x)
+    let u = std.f32.min(std.f32.abs(z) / q.w, 1.0)
+    0.5 * (q.top + q.low) + 0.5 * (q.top - q.low) * std.f32.pow(std.f32.max(1.0 - std.f32.pow(u, q.sq), 0.0), 1.0 / q.sq)
+}
+/// Height of the underside at (x, z).
+priv fn low_at(c: [Cut], x: f32, z: f32) -> f32 {
+    let q = cut_at(c, x)
+    q.top + q.low - top_at(c, x, z)
+}
+/// A single upholstered pad whose underside is the skin it lies on. Ribs are stitched in, not separate rolls.
+priv struct Pad { from: f32, to: f32, half: f32, thick: f32, ribs: f32, rise: f32 }
+priv fn pad_on(c: [Cut], p: Pad) -> bloodshot.Mesh3D {
+    let rings: Vec<Vec<bloodshot.V3>> = []
+    let n: u64 = 220
+    let m: u64 = 44
+    for i in 0..n + 1 {
+        let u = i.to_f32() / n.to_f32()
+        let x = mixf(p.from, p.to, u)
+        let q = cut_at(c, x)
+        // Rounded plan: the pad narrows at both ends.
+        let endx = std.f32.min(u, 1.0 - u) * std.f32.abs(p.to - p.from)
+        let round = std.f32.sqrt(std.f32.max(1.0 - std.f32.pow(1.0 - ui.clamp01(endx / 0.035), 2.0), 0.0))
+        let half = std.f32.min(p.half, q.w * 0.93) * (0.82 + 0.18 * round)
+        let full = p.thick * (0.30 + 0.70 * round) + p.rise * std.f32.pow(u, 6.0)
+        let ring: Vec<bloodshot.V3> = []
+        for j in 0..m {
+            let s = j.to_f32() / (m - 1).to_f32() * 2.0 - 1.0
+            let edge = std.f32.pow(std.f32.max(1.0 - std.f32.pow(std.f32.abs(s), 5.0), 0.0), 0.5)
+            let inner = ease((0.86 - std.f32.abs(s)) / 0.10) * ease(endx / 0.03 - 0.6)
+            let rib = std.f32.abs(std.f32.sin(u * p.ribs * std.f32.PI))
+            let stitch = -0.009 * inner * std.f32.exp(-7.0 * rib) + 0.0035 * inner * rib
+            let piping = -0.0035 * std.f32.exp(-std.f32.pow((std.f32.abs(s) - 0.90) / 0.025, 2.0))
+            ring.push(v(x, top_at(c, x, s * half) - 0.0015 + (full + stitch + piping) * edge, s * half))
+        }
+        for j in 0..m {
+            let s = 1.0 - j.to_f32() / (m - 1).to_f32() * 2.0
+            ring.push(v(x, top_at(c, x, s * half) - 0.0025, s * half * 0.999))
+        }
+        rings.push(move ring)
+    }
+    bloodshot.mesh_loft(rings.view_of(), bloodshot.LoftSpec { cap: true })
+}
+/// A painted line on the skin between two heights, -1 bottom to 1 top.
+priv fn stripe_on(c: [Cut], tuck: f32, from: f32, to: f32, y0: f32, y1: f32, width: f32, side: f32) -> bloodshot.Mesh3D {
+    let rings: Vec<Vec<bloodshot.V3>> = []
+    for i in 0..161 {
+        let u = i.to_f32() / 160.0
+        let q = cut_at(c, mixf(from, to, u))
+        let hy = 0.5 * (q.top - q.low)
+        let mid = mixf(y0, y1, ease(u))
+        let half = 0.5 * width / hy * std.f32.pow(std.f32.sin(std.f32.PI * (0.02 + 0.96 * u)), 0.35)
+        let ring: Vec<bloodshot.V3> = []
+        for j in 0..7 {
+            let y = std.num.clamp<f32>(mid + half * (j.to_f32() / 3.0 - 1.0), -0.97, 0.97)
+            let wide = std.f32.pow(std.f32.max(1.0 - std.f32.pow(std.f32.abs(y), q.sq), 0.0), 1.0 / q.sq)
+            let lift = if j == 0 || j == 6 { -0.0006 } else { 0.0005 }
+            ring.push(v(q.x, 0.5 * (q.top + q.low) + hy * y, side * (q.w * wide * (1.0 - tuck * ui.clamp01(-y)) + lift)))
+        }
+        rings.push(move ring)
+    }
+    let m = bloodshot.mesh_loft(rings.view_of(), bloodshot.LoftSpec { closed_u: false })
+    if side < 0.0 { bloodshot.mesh_flip_winding(mut m); bloodshot.mesh_recompute_normals(mut m) }
+    m
+}
+
+/// A cast metal part: simple solids melted together into one body.
+@derive(Copy)
+priv enum Solid {
+    Box { c: bloodshot.V3, half: bloodshot.V3, r: f32 }
+    Rod { a: bloodshot.V3, b: bloodshot.V3, r: f32 }
+    Pill { a: bloodshot.V3, b: bloodshot.V3, r: f32 }
+    Fins { c: bloodshot.V3, half: bloodshot.V3, core: bloodshot.V3, pitch: f32, thick: f32 }
+}
+@derive(Copy)
+priv struct Melt { s: Solid, k: f32, cut: bool }
+priv fn add(s: Solid, k: f32) -> Melt { Melt { s, k, cut: false } }
+priv fn carve(s: Solid, k: f32) -> Melt { Melt { s, k, cut: true } }
+priv struct Casting { m: Vec<Melt> }
+impl bloodshot.SdfField for Casting { fn dist(c: Casting, p: bloodshot.V3) -> f32 { cast_at(c, p) } }
+priv fn cast_at(c: Casting, p: bloodshot.V3) -> f32 {
+    let d: f32 = 1.0e3
+    for q in c.m {
+        let e = match q.s {
+            .Box { c: o, half, r } => bloodshot.sdf_round_box(p.sub(o), half, r)
+            .Rod { a, b, r } => bloodshot.sdf_cylinder(p, a, b, r)
+            .Pill { a, b, r } => bloodshot.sdf_capsule(p, a, b, r)
+            .Fins { c: o, half, core, pitch, thick } => {
+                let l = p.sub(o)
+                let y = l.y / pitch
+                let slot = (std.f32.abs(y - std.f32.floor(y + 0.5)) * pitch - thick * 0.5) * 0.9
+                let outer = bloodshot.sdf_round_box(l, half, 0.010)
+                std.f32.min(bloodshot.sdf_smax_quad(outer, slot, 0.0015), bloodshot.sdf_round_box(l, core, 0.008))
+            }
+        }
+        d = if q.cut { bloodshot.sdf_smax_quad(d, -e, q.k) } else { bloodshot.sdf_smin_quad(d, e, q.k) }
+    }
+    d
+}
+priv fn cast(move m: Vec<Melt>, lo: bloodshot.V3, hi: bloodshot.V3, cell: f32) -> bloodshot.Mesh3D fails { bloodshot.Error } {
+    let c = Casting { m: move m }
+    let made = bloodshot.sdf_mesh_field(c, bloodshot.SdfGrid { min: lo, max: hi, nx: ((hi.x - lo.x) / cell).to_u32(), ny: ((hi.y - lo.y) / cell).to_u32(), nz: ((hi.z - lo.z) / cell).to_u32(), lipschitz: 1.3 })?
+    let mesh = move made.mesh
+    bloodshot.sdf_recompute_normals(mut mesh, c, cell * 0.4)
+    mesh
+}
+/// A strip bent around a wheel, such as a mudguard.
+priv fn guard(o: bloodshot.V3, r: f32, half: f32, a0: f32, a1: f32) -> bloodshot.Mesh3D {
+    let rings: Vec<Vec<bloodshot.V3>> = []
+    for i in 0..97 {
+        let u = i.to_f32() / 96.0
+        let a = mixf(a0, a1, u)
+        let fade = std.f32.sqrt(std.f32.max(1.0 - std.f32.pow(1.0 - ui.clamp01(std.f32.min(u, 1.0 - u) / 0.06), 2.0), 0.0))
+        let w = half * (0.35 + 0.65 * fade)
+        let ring: Vec<bloodshot.V3> = []
+        for k in 0..2 {
+            for j in 0..19 {
+                let s = if k == 0 { j.to_f32() / 9.0 - 1.0 } else { 1.0 - j.to_f32() / 9.0 }
+                let rr = r - 0.020 * s * s * std.f32.abs(s) - (if k == 0 { 0.0 } else { 0.0022 })
+                ring.push(o.add(v(rr * std.f32.cos(a), rr * std.f32.sin(a), -w * s)))
+            }
+        }
+        rings.push(move ring)
+    }
+    bloodshot.mesh_loft(rings.view_of(), bloodshot.LoftSpec { cap: true })
+}
+
+/// Lays a picture over a pad in metres, from above and down both sides, so that it travels with the pad.
+priv fn skin_uv(move m: bloodshot.Mesh3D) -> bloodshot.Mesh3D {
+    let top = -100.0f32
+    let wide = 0.001f32
+    for p in m.positions { top = std.f32.max(top, p.y); wide = std.f32.max(wide, std.f32.abs(p.z)) }
+    for i in 0..m.uvs.len() {
+        let p = m.positions[i]
+        let s = p.z / wide
+        let t = m.uvs[i]
+        t.u = p.x
+        t.v = p.z + s * s * s * (top - p.y)
+        m.uvs[i] = t
+    }
+    move m
+}
+// Waveflow material library for Blood. Paste this before the scene's main code (every name starts with mat_).
+//
+//   let look = mat_load(mut g, "/path/materiales/metal/lamina_antideslizante", "real", bloodshot.v3(1.0, 0.3, 0.0))?
+//
+// The folder holds color.jpg normal.jpg rough.jpg metal.jpg alpha.jpg gray.jpg height.png and numeros.txt. Missing maps are skipped.
+// Styles: real, mojado, arcilla, marca (uses the color), oro, cristal, ilustrado.
+// Load each folder once per film, in the function that builds the scene: it needs { std.sys.Fs }.
+// Tile with the mesh UVs and uv_scale on things that move. For ground and walls set triplanar_scale = 1 / size_m.
+
+priv fn mat_num(text: str, name: str, initial: f32) -> f32 {
+    for line in text.split("\n") {
+        let w = line.split(" ")
+        if w.len() >= 2 && w[0] == name { return (std.num.parse_f64(w[1]) ?? initial.to_f64()).to_f32() }
+    }
+    initial
+}
+priv fn mat_rgb(text: str, name: str, c: f32) -> bloodshot.V3 {
+    bloodshot.v3(mat_num(text, "${name}_r", c), mat_num(text, "${name}_g", c), mat_num(text, "${name}_b", c))
+}
+priv fn mat_map(mut g: bloodshot.Geometry3D, path: str) -> bloodshot.Map3D needs { std.sys.Fs } fails { bloodshot.Error } {
+    let bytes: Vec<u8> = std.sys.Fs.read(path) catch { _ => [] }
+    if bytes.len() < 16 { return bloodshot.Map3D {} }
+    g.encoded_image(bytes)?
+}
+priv fn mat_load(mut g: bloodshot.Geometry3D, folder: str, style: str, color: bloodshot.V3) -> bloodshot.Material3D needs { std.sys.Fs } fails { bloodshot.Error } {
+    let t = std.sys.Fs.read_text("$folder/numeros.txt") catch { _ => "" }
+    let normal = mat_map(mut g, "$folder/normal.jpg")?
+    let alpha = mat_map(mut g, "$folder/alpha.jpg")?
+    let n = mat_num(t, "normal", 1.0)
+    let base = bloodshot.Material3D { normal_map: normal, normal_strength: n, specular_aa: 1.0, alpha_map: alpha }
+    if style == "arcilla" { return bloodshot.Material3D { albedo: bloodshot.v3(0.80, 0.78, 0.75), roughness: 0.9, ..base.clone() } }
+    if style == "oro" { return bloodshot.Material3D { albedo: bloodshot.v3(1.0, 0.68, 0.27), metallic: 1.0, roughness: 0.2, ..base.clone() } }
+    if style == "cristal" { return bloodshot.Material3D { albedo: bloodshot.v3(1.0, 1.0, 1.0), roughness: 0.0, ior: 1.5, transparent_shadows: true, ..base.clone() } }
+    let gray = style == "marca"
+    let map = mat_map(mut g, if gray { "$folder/gray.jpg" } else { "$folder/color.jpg" })?
+    let tint = mat_rgb(t, "tint", 1.0)
+    let real = bloodshot.Material3D {
+        albedo: if gray { color } else { tint }, albedo_map: map
+        roughness: mat_num(t, "rough", 1.0), roughness_map: mat_map(mut g, "$folder/rough.jpg")?
+        metallic: mat_num(t, "metal", 0.0), metallic_map: mat_map(mut g, "$folder/metal.jpg")?
+        clearcoat: mat_num(t, "coat", 0.0), coat_roughness: mat_num(t, "coat_rough", 0.08), fuzz_weight: mat_num(t, "fuzz", 0.0)
+        subsurface: mat_num(t, "sss", 0.0), anisotropy: mat_num(t, "aniso", 0.0), film_thickness_nm: mat_num(t, "film", 0.0)
+        ior: mat_num(t, "ior", 0.0), transmission_roughness: mat_num(t, "trough", 0.0), sigma_a: mat_rgb(t, "absorb", 0.0)
+        ..base.clone()
+    }
+    if style == "mojado" {
+        return bloodshot.Material3D { albedo: real.albedo.mul(0.55), roughness: real.roughness * 0.5, clearcoat: 1.0, coat_roughness: 0.03, coat_ior: 1.333, fuzz_weight: 0.0, ..real.clone() }
+    }
+    if style == "ilustrado" { return bloodshot.Material3D { print_color: tint, print_mix: 0.72, clearcoat: 0.0, fuzz_weight: 0.0, metallic: 0.0, ..real.clone() } }
+    real
+}
+
+@derive(Copy)
+priv enum Look { Paint, Gold, Leather, LeatherBlack, Chrome, Alloy, Cast, Iron, FrameBlack, Steel, Rubber, Grip, Tread, Glass, White, Red, Lamp, Dial }
+
+priv fn aged(ao: f32, dust: f32, mottle: f32, rough: f32, scale: f32) -> bloodshot.Weathering {
+    bloodshot.Weathering { ao_strength: ao, ao_radius: 0.05, top_amount: dust, mottle, roughness_breakup: rough, scale }
+}
+priv fn look(k: Look, m: Maps) -> bloodshot.Material3D {
+    match k {
+        .Paint => bloodshot.Material3D { albedo: bloodshot.V3.srgb(18u8, 62u8, 44u8), roughness: 0.40, clearcoat: 1.0, coat_roughness: 0.045, coat_ior: 1.55, weather: aged(0.25, 0.02, 0.05, 0.10, 6.0) }
+        .Gold => bloodshot.Material3D { albedo: bloodshot.V3.srgb(206u8, 164u8, 84u8), roughness: 0.35, clearcoat: 1.0, coat_roughness: 0.05, coat_ior: 1.5 }
+        .Leather => bloodshot.Material3D { albedo: v(0.50 * m.hide.albedo.x, 0.40 * m.hide.albedo.y, 0.34 * m.hide.albedo.z), uv_scale: 4.2, specular_weight: 0.7, base_ior: 1.45, weather: aged(0.6, 0.02, 0.18, 0.15, 9.0), ..m.hide.clone() }
+        .LeatherBlack => bloodshot.Material3D { albedo: m.hide_black.albedo.mul(0.33), uv_scale: 4.0, specular_weight: 0.55, base_ior: 1.45, weather: aged(0.6, 0.015, 0.15, 0.15, 9.0), ..m.hide_black.clone() }
+        .Chrome => bloodshot.Material3D { weather: aged(0.2, 0.01, 0.03, 0.10, 8.0), ..m.chrome.clone() }
+        .Alloy => bloodshot.Material3D { albedo: v(0.64, 0.635, 0.62), metallic: 1.0, roughness: 0.22, weather: aged(0.5, 0.02, 0.12, 0.35, 9.0) }
+        .Cast => bloodshot.Material3D { albedo: v(0.50, 0.495, 0.48), metallic: 0.92, roughness: 0.48, normal_map: m.cast, triplanar_scale: 3.0, normal_strength: 0.35, weather: aged(0.75, 0.04, 0.25, 0.35, 9.0) }
+        .Iron => bloodshot.Material3D { albedo: v(0.045, 0.044, 0.043), metallic: 0.25, roughness: 0.56, normal_map: m.cast, triplanar_scale: 3.0, normal_strength: 0.4, weather: aged(0.6, 0.05, 0.2, 0.3, 9.0) }
+        .FrameBlack => bloodshot.Material3D { albedo: v(0.014, 0.014, 0.015), roughness: 0.34, clearcoat: 0.85, coat_roughness: 0.10, coat_ior: 1.5, weather: aged(0.3, 0.05, 0.1, 0.25, 8.0) }
+        .Steel => bloodshot.Material3D { albedo: v(0.54, 0.535, 0.52), metallic: 1.0, roughness: 0.30, weather: aged(0.5, 0.02, 0.15, 0.3, 12.0) }
+        .Rubber => bloodshot.Material3D { weather: aged(0.4, 0.03, 0.2, 0.2, 9.0), ..m.rubber.clone() }
+        .Grip => bloodshot.Material3D { triplanar_scale: 6.0, ..m.grip.clone() }
+        .Tread => bloodshot.Material3D { albedo: v(0.010, 0.0098, 0.0094), roughness: 0.86, specular_weight: 0.45, normal_map: m.cast, triplanar_scale: 3.0, normal_strength: 0.3, weather: bloodshot.Weathering { ao_strength: 0.6, ao_radius: 0.03, mottle: 0.35, roughness_breakup: 0.3, scale: 7.0, top_amount: 0.06 } }
+        .Glass => bloodshot.Material3D { albedo: v(0.55, 0.56, 0.56), roughness: 0.06, clearcoat: 1.0, coat_roughness: 0.01, coat_ior: 1.55, metallic: 0.55, normal_map: m.flute, uv_scale: 1.0, normal_strength: 0.5 }
+        .White => bloodshot.Material3D { albedo: v(0.80, 0.79, 0.76), roughness: 0.3, clearcoat: 1.0, coat_roughness: 0.02, coat_ior: 1.5 }
+        .Red => bloodshot.Material3D { albedo: v(0.42, 0.012, 0.010), roughness: 0.12, clearcoat: 1.0, coat_roughness: 0.02, coat_ior: 1.5 }
+        .Lamp => bloodshot.Material3D { albedo: v(0.0, 0.0, 0.0), emission: v(6.0, 5.2, 4.0) }
+        .Dial => bloodshot.Material3D { albedo: v(0.012, 0.012, 0.013), roughness: 0.10, clearcoat: 1.0, coat_roughness: 0.01, coat_ior: 1.5 }
+    }
+}
+priv fn ghosted(move m: bloodshot.Material3D, g: f32) -> bloodshot.Material3D {
+    if g <= 0.0 { return m }
+    bloodshot.Material3D {
+        albedo: mixv(m.albedo, v(0.86, 0.80, 0.69), g), roughness: mixf(m.roughness, 0.9, g), metallic: m.metallic * (1.0 - ease(g * 1.6))
+        clearcoat: m.clearcoat * (1.0 - g), coat_roughness: m.coat_roughness, coat_ior: m.coat_ior, base_ior: m.base_ior
+        emission: m.emission.mul(1.0 - g), matte_group: 1u8
+    }
+}
+priv struct Maps { cast: bloodshot.Map3D, flute: bloodshot.Map3D, hide: bloodshot.Material3D, hide_black: bloodshot.Material3D, chrome: bloodshot.Material3D, rubber: bloodshot.Material3D, grip: bloodshot.Material3D }
+
+// @parts: one name per number, read by the check
+priv const FRAME: u32 = 1u32
+priv const SWINGARM: u32 = 2u32
+priv const SHOCKS: u32 = 3u32
+priv const FORK: u32 = 4u32
+priv const WHEEL_FRONT: u32 = 5u32
+priv const WHEEL_REAR: u32 = 6u32
+priv const CRANKCASE: u32 = 7u32
+priv const BARREL: u32 = 8u32
+priv const HEAD: u32 = 9u32
+priv const TIMING_COVER: u32 = 10u32
+priv const PRIMARY_COVER: u32 = 11u32
+priv const CARBURETTORS: u32 = 12u32
+priv const EXHAUST: u32 = 13u32
+priv const TANK: u32 = 14u32
+priv const TANK_MOUNTS: u32 = 15u32
+priv const TAIL_UNIT: u32 = 16u32
+priv const SEAT: u32 = 17u32
+priv const HANDLEBARS: u32 = 18u32
+priv const HEADLAMP: u32 = 19u32
+priv const CLOCKS: u32 = 20u32
+priv const GUARD_FRONT: u32 = 21u32
+priv const GUARD_REAR: u32 = 22u32
+priv const OIL_TANK: u32 = 23u32
+priv const FOOTRESTS: u32 = 24u32
+priv const CHAIN: u32 = 25u32
+priv const TAIL_LAMP: u32 = 26u32
+priv const CABLES: u32 = 27u32
+priv const STRIPES: u32 = 28u32
+priv const TANK_CAP: u32 = 29u32
+priv const KICKSTART: u32 = 30u32
+priv const STAND: u32 = 31u32
+
+priv const AF: bloodshot.V3 = bloodshot.V3 { x: 0.74, y: 0.325, z: 0.0 }
+priv const AR: bloodshot.V3 = bloodshot.V3 { x: -0.68, y: 0.325, z: 0.0 }
+/// A point on a fork leg, s metres above the axle.
+priv fn leg(s: f32, z: f32) -> bloodshot.V3 { v(AF.x - 0.454 * s, AF.y + 0.891 * s, z) }
+priv fn steer(s: f32) -> bloodshot.V3 { v(AF.x - 0.454 * s - 0.0446, AF.y + 0.891 * s - 0.0227, 0.0) }
+
+priv fn bolt(mut k: Kit, mut g: bloodshot.Geometry3D, p: bloodshot.V3, dir: bloodshot.V3, r: f32) {
+    put(mut k, mut g, turned([pf(0.0, -0.006), pf(r * 1.35, -0.006), pf(r * 1.35, 0.0015), pf(r, 0.0018), pf(r, r * 0.9), pf(r * 0.8, r * 1.05), pf(0.0, r * 1.05)], p, dir, 6), .Steel)
+}
+
+priv fn wheel(mut k: Kit, mut g: bloodshot.Geometry3D, o: bloodshot.V3, rim: f32, w: f32, rear: bool) {
+    let outer: f32 = if rear { 0.3207 } else { 0.325 }
+    let crown = outer - rim - 0.006
+    let mid = rim + 0.006 + crown * 0.46
+    let p: Vec<bloodshot.Profile3D> = []
+    for i in 0..121 {
+        let a = (i.to_f32() / 120.0 * 2.0 - 1.0) * 2.42
+        let r = mid + crown * 0.54 * std.f32.cos(a)
+        let z = w * std.f32.sin(a)
+        // The front tyre has ribs that run around it, the rear one has blocks.
+        let groove = if !rear && std.f32.abs(a) < 1.0 { 0.0035 * std.f32.exp(-std.f32.pow(std.f32.sin(a * 3.0 * std.f32.PI) / 0.34, 2.0)) } else { 0.0 }
+        let wall = if std.f32.abs(std.f32.abs(a) - 1.75) < 0.03 { 0.0012 } else { 0.0 }
+        p.push(pf(r - groove + wall, z))
+    }
+    p.push(pf(rim - 0.002, w * std.f32.sin(2.42) * 0.9))
+    p.push(pf(rim - 0.002, -w * std.f32.sin(2.42) * 0.9))
+    let first = p[0]
+    p.push(first)
+    put(mut k, mut g, turned(p.view_of(), o, ZUP, 200), .Tread)
+    if rear {
+        let block = g.add(box(0.019, 0.007, 0.0155, 0.0015))
+        for i in 0..64 { for row in 0..5 {
+            let side = row.to_f32() - 2.0
+            let b = side * 0.40
+            let a = (i.to_f32() + (if row % 2 == 1 { 0.5 } else { 0.0 })) / 64.0 * std.f32.TAU
+            let r = mid + crown * 0.54 * std.f32.cos(b) + 0.0008
+            let out = v(std.f32.cos(a), std.f32.sin(a), 0.0)
+            let n = out.mul(std.f32.cos(b)).add(ZUP.mul(std.f32.sin(b))).unit()
+            let along = v(-std.f32.sin(a), std.f32.cos(a), 0.0).add(ZUP.mul(0.4 * (if side < 0.0 { -1.0 } else if side > 0.0 { 1.0 } else { 0.0 }))).unit()
+            let x = along.sub(n.mul(along.dot(n))).unit()
+            again(mut k, block, bloodshot.Transform3D { x, y: n, z: x.cross(n), origin: o.add(out.mul(r)).add(ZUP.mul(w * std.f32.sin(b))) }, .Tread)
+        } }
+    }
+    // Chrome rim with rolled edges and a dropped middle.
+    let h = w * 0.68
+    put(mut k, mut g, turned([pf(rim - 0.014, -h), pf(rim + 0.002, -h - 0.002), pf(rim + 0.008, -h), pf(rim + 0.008, -h + 0.004), pf(rim - 0.002, -h + 0.007), pf(rim - 0.006, -h * 0.5), pf(rim - 0.015, -h * 0.28), pf(rim - 0.015, h * 0.28), pf(rim - 0.006, h * 0.5), pf(rim - 0.002, h - 0.007), pf(rim + 0.008, h - 0.004), pf(rim + 0.008, h), pf(rim + 0.002, h + 0.002), pf(rim - 0.014, h), pf(rim - 0.020, h * 0.5), pf(rim - 0.019, 0.0), pf(rim - 0.020, -h * 0.5), pf(rim - 0.014, -h)], o, ZUP, 160), .Chrome)
+    // Drum brake in the hub: finned drum, back plate with bolts and an air scoop.
+    let d: f32 = if rear { 0.088 } else { 0.100 }
+    let hz: f32 = 0.044
+    let drum: Vec<bloodshot.Profile3D> = []
+    drum.push(pf(0.0, -hz))
+    drum.push(pf(0.030, -hz))
+    drum.push(pf(0.034, -hz + 0.006))
+    drum.push(pf(d - 0.010, -hz + 0.012))
+    for i in 0..5 {
+        let z = -hz + 0.014 + 0.0135 * i.to_f32()
+        for q in [pf(d - 0.003, z), pf(d, z + 0.0012), pf(d, z + 0.0038), pf(d - 0.003, z + 0.005), pf(d - 0.007, z + 0.006), pf(d - 0.007, z + 0.0125)] { drum.push(q) }
+    }
+    drum.push(pf(d + 0.004, hz - 0.006))
+    drum.push(pf(d + 0.004, hz))
+    drum.push(pf(0.0, hz))
+    put(mut k, mut g, turned(drum.view_of(), o, ZUP, 96), .Cast)
+    put(mut k, mut g, turned([pf(0.0, hz - 0.002), pf(d - 0.003, hz - 0.002), pf(d - 0.003, hz + 0.004), pf(d - 0.010, hz + 0.008), pf(0.052, hz + 0.013), pf(0.046, hz + 0.010), pf(0.030, hz + 0.010), pf(0.026, hz + 0.020), pf(0.0, hz + 0.020)], o, ZUP, 96), .Alloy)
+    for i in 0..3 {
+        let a = 0.6 + i.to_f32() * 2.094
+        bolt(mut k, mut g, o.add(v(0.070 * std.f32.cos(a), 0.070 * std.f32.sin(a), hz + 0.011)), ZUP, 0.0055)
+    }
+    if !rear {
+        put_at(mut k, mut g, box(0.052, 0.026, 0.014, 0.005), tilt(o.add(v(0.045, 0.056, hz + 0.010)), -0.85), .Alloy)
+        put_at(mut k, mut g, box(0.040, 0.016, 0.004, 0.0015), tilt(o.add(v(0.047, 0.058, hz + 0.0165)), -0.85), .FrameBlack)
+    }
+    // Brake arm.
+    put(mut k, mut g, rod(o.add(v(-0.040, 0.052, hz + 0.004)), o.add(v(-0.040, 0.052, hz + 0.024)), 0.008, 0.001), .Steel)
+    put_at(mut k, mut g, box(0.060, 0.012, 0.005, 0.002), tilt(o.add(v(-0.022, 0.070, hz + 0.0225)), 0.8), .Steel)
+    // Axle with nuts.
+    put(mut k, mut g, rod(o.add(v(0.0, 0.0, -0.128)), o.add(v(0.0, 0.0, 0.128)), 0.0085, 0.001), .Steel)
+    // Spoke flanges and 40 spokes, laced in crossed pairs from flange to rim.
+    let spoke = g.add(bloodshot.Mesh3D.lathe([pf(0.0, -0.5), pf(0.0016, -0.5), pf(0.0016, 0.5), pf(0.0, 0.5)], 8))
+    let nipple = g.add(bloodshot.Mesh3D.lathe([pf(0.0, -0.007), pf(0.0028, -0.007), pf(0.0028, 0.007), pf(0.0, 0.007)], 8))
+    for i in 0..40 {
+        let a = i.to_f32() / 40.0 * std.f32.TAU
+        let lean = if i % 2 == 0 { 0.66 } else { -0.66 }
+        let s = if (i / 2) % 2 == 0 { 1.0 } else { -1.0 }
+        let a0 = a - lean
+        let from = o.add(v((d - 0.006) * std.f32.cos(a0), (d - 0.006) * std.f32.sin(a0), s * (hz - 0.010)))
+        let to = o.add(v((rim - 0.017) * std.f32.cos(a), (rim - 0.017) * std.f32.sin(a), s * 0.006))
+        let dir = to.sub(from)
+        again(mut k, spoke, bloodshot.Transform3D.align_y(mixv(from, to, 0.5), dir).scaled(1.0, dir.length(), 1.0), .Steel)
+        again(mut k, nipple, bloodshot.Transform3D.align_y(to.sub(dir.unit().mul(0.004)), dir), .Alloy)
+    }
+}
+
+priv fn body_cuts() -> Vec<Cut> {
+    smooth_cuts([
+        Cut { x: 0.372, top: 0.854, low: 0.798, w: 0.030, sq: 2.1 }, Cut { x: 0.360, top: 0.884, low: 0.768, w: 0.072, sq: 2.3 }
+        Cut { x: 0.325, top: 0.902, low: 0.741, w: 0.108, sq: 2.5 }, Cut { x: 0.255, top: 0.921, low: 0.737, w: 0.128, sq: 2.6 }
+        Cut { x: 0.170, top: 0.923, low: 0.737, w: 0.130, sq: 2.6 }, Cut { x: 0.080, top: 0.908, low: 0.737, w: 0.116, sq: 2.6 }
+        Cut { x: 0.000, top: 0.878, low: 0.737, w: 0.098, sq: 2.6 }, Cut { x: -0.065, top: 0.842, low: 0.737, w: 0.088, sq: 2.6 }
+        Cut { x: -0.098, top: 0.812, low: 0.741, w: 0.078, sq: 2.5 }, Cut { x: -0.108, top: 0.792, low: 0.751, w: 0.058, sq: 2.3 }
+    ][..], 180)
+}
+priv fn tail_cuts() -> Vec<Cut> {
+    smooth_cuts([
+        Cut { x: -0.113, top: 0.736, low: 0.713, w: 0.090, sq: 5.0 }, Cut { x: -0.150, top: 0.733, low: 0.705, w: 0.104, sq: 5.0 }
+        Cut { x: -0.280, top: 0.727, low: 0.704, w: 0.116, sq: 5.0 }, Cut { x: -0.420, top: 0.727, low: 0.704, w: 0.120, sq: 5.0 }
+        Cut { x: -0.540, top: 0.736, low: 0.704, w: 0.118, sq: 4.6 }, Cut { x: -0.590, top: 0.765, low: 0.704, w: 0.116, sq: 3.4 }
+        Cut { x: -0.625, top: 0.818, low: 0.706, w: 0.113, sq: 2.7 }, Cut { x: -0.680, top: 0.843, low: 0.712, w: 0.106, sq: 2.4 }
+        Cut { x: -0.740, top: 0.836, low: 0.724, w: 0.094, sq: 2.3 }, Cut { x: -0.790, top: 0.812, low: 0.742, w: 0.072, sq: 2.2 }
+        Cut { x: -0.815, top: 0.792, low: 0.757, w: 0.042, sq: 2.1 }
+    ][..], 200)
+}
+
+priv fn build(mut g: bloodshot.Geometry3D, seat: u32) -> Kit fails { bloodshot.Error } {
+    let k = Kit { items: [], now: 0u32 }
+    k.now = WHEEL_FRONT
+    wheel(mut k, mut g, AF, 0.241, 0.044, false)
+    k.now = WHEEL_REAR
+    wheel(mut k, mut g, AR, 0.228, 0.051, true)
+    // Sprocket on the left of the rear hub.
+    let teeth: Vec<bloodshot.Profile3D> = [pf(0.030, -0.002), pf(0.083, -0.002), pf(0.086, 0.0), pf(0.083, 0.002), pf(0.030, 0.002), pf(0.030, -0.002)]
+    put(mut k, mut g, turned(teeth.view_of(), v(AR.x, AR.y, -0.070), ZUP, 96), .Steel)
+    put(mut k, mut g, rod(v(AR.x, AR.y, -0.073), v(AR.x, AR.y, -0.040), 0.036, 0.002), .Cast)
+    let tooth = g.add(box(0.008, 0.008, 0.0036, 0.001))
+    for i in 0..46 {
+        let a = i.to_f32() / 46.0 * std.f32.TAU
+        again(mut k, tooth, tilt(v(AR.x + 0.0865 * std.f32.cos(a), AR.y + 0.0865 * std.f32.sin(a), -0.070), a + 0.785), .Steel)
+    }
+
+    // Frame: a double cradle. One top loop runs from the steering head around the tail and back.
+    k.now = FRAME
+    let h0 = steer(0.445)
+    let h1 = steer(0.612)
+    put(mut k, mut g, turned([pf(0.0, 0.0), pf(0.031, 0.0), pf(0.033, 0.003), pf(0.033, 0.016), pf(0.027, 0.022), pf(0.027, 0.145), pf(0.033, 0.151), pf(0.033, 0.164), pf(0.031, 0.167), pf(0.0, 0.167)], h0, h1.sub(h0), 48), .FrameBlack)
+    let hb = steer(0.560)
+    let hl = steer(0.475)
+    put(mut k, mut g, tube([hb, v(0.33, 0.736, 0.062), v(0.22, 0.720, 0.088), v(0.06, 0.718, 0.095), v(-0.05, 0.712, 0.100), v(-0.14, 0.694, 0.104), v(-0.28, 0.690, 0.105), v(-0.45, 0.690, 0.103), v(-0.62, 0.694, 0.090), v(-0.71, 0.706, 0.060), v(-0.735, 0.710, 0.0), v(-0.71, 0.706, -0.060), v(-0.62, 0.694, -0.090), v(-0.45, 0.690, -0.103), v(-0.28, 0.690, -0.105), v(-0.14, 0.694, -0.104), v(-0.05, 0.712, -0.100), v(0.06, 0.718, -0.095), v(0.22, 0.720, -0.088), v(0.33, 0.736, -0.062), hb][..], 0.0140, 360), .FrameBlack)
+    for s in [-1.0f32, 1.0f32] {
+        put(mut k, mut g, tube([hl, v(0.430, 0.625, 0.055 * s), v(0.392, 0.440, 0.100 * s), v(0.352, 0.255, 0.115 * s), v(0.285, 0.190, 0.116 * s), v(0.10, 0.184, 0.116 * s), v(-0.14, 0.184, 0.116 * s), v(-0.222, 0.225, 0.116 * s), v(-0.250, 0.340, 0.116 * s), v(-0.270, 0.520, 0.113 * s), v(-0.290, 0.692, 0.105 * s)][..], 0.0140, 200), .FrameBlack)
+        put(mut k, mut g, tube([v(-0.255, 0.400, 0.116 * s), v(-0.40, 0.545, 0.118 * s), v(-0.55, 0.692, 0.097 * s)][..], 0.0100, 40), .FrameBlack)
+        // Gussets, shock brackets and engine plates.
+        put_at(mut k, mut g, box(0.050, 0.055, 0.008, 0.003), spot(v(-0.560, 0.672, 0.106 * s)), .FrameBlack)
+        put_at(mut k, mut g, box(0.054, 0.100, 0.006, 0.002), spot(v(-0.228, 0.335, 0.106 * s)), .FrameBlack)
+        put_at(mut k, mut g, box(0.200, 0.050, 0.006, 0.002), tilt(v(0.287, 0.345, 0.101 * s), 0.10), .Steel)
+        bolt(mut k, mut g, v(0.195, 0.337, 0.104 * s), v(0.0, 0.0, s), 0.007)
+        bolt(mut k, mut g, v(0.340, 0.350, 0.104 * s), v(0.0, 0.0, s), 0.007)
+        bolt(mut k, mut g, v(-0.222, 0.325, 0.109 * s), v(0.0, 0.0, s), 0.010)
+    }
+    for p in [v(-0.14, 0.184, 0.0), v(0.285, 0.190, 0.0), v(-0.290, 0.692, 0.0)] { put(mut k, mut g, rod(v(p.x, p.y, -0.114), v(p.x, p.y, 0.114), 0.011, 0.001), .FrameBlack) }
+
+    k.now = SWINGARM
+    put(mut k, mut g, rod(v(-0.222, 0.325, -0.103), v(-0.222, 0.325, 0.103), 0.0185, 0.002), .FrameBlack)
+    for s in [-1.0f32, 1.0f32] {
+        put(mut k, mut g, tube([v(-0.222, 0.325, 0.084 * s), v(-0.34, 0.325, 0.094 * s), v(-0.70, 0.325, 0.098 * s)][..], 0.0145, 40), .FrameBlack)
+        put_at(mut k, mut g, box(0.092, 0.040, 0.009, 0.003), spot(v(-0.692, 0.325, 0.107 * s)), .Steel)
+        put(mut k, mut g, turned([pf(0.0, 0.0), pf(0.019, 0.0), pf(0.019, 0.003), pf(0.0135, 0.004), pf(0.0135, 0.014), pf(0.0115, 0.016), pf(0.0, 0.016)], v(AR.x, AR.y, 0.111 * s), v(0.0, 0.0, s), 6), .Steel)
+        put(mut k, mut g, rod(v(-0.632, 0.325, 0.098 * s), v(-0.632, 0.358, 0.112 * s), 0.011, 0.002), .FrameBlack)
+    }
+
+    k.now = SHOCKS
+    for s in [-1.0f32, 1.0f32] {
+        let lo = v(-0.632, 0.362, 0.129 * s)
+        let hi = v(-0.560, 0.672, 0.126 * s)
+        let d = hi.sub(lo).unit()
+        for p in [lo, hi] { put(mut k, mut g, turned([pf(0.0, -0.018), pf(0.013, -0.018), pf(0.015, -0.014), pf(0.015, 0.012), pf(0.013, 0.014), pf(0.0, 0.014)], p, v(0.0, 0.0, s), 32), .Rubber) }
+        put(mut k, mut g, rod(lo.add(d.mul(0.010)), hi.sub(d.mul(0.010)), 0.0065, 0.001), .Chrome)
+        put(mut k, mut g, turned([pf(0.0, 0.0), pf(0.015, 0.0), pf(0.017, 0.010), pf(0.019, 0.090), pf(0.026, 0.094), pf(0.026, 0.100), pf(0.0, 0.100)], lo.add(d.mul(0.012)), d, 40), .FrameBlack)
+        put(mut k, mut g, turned([pf(0.0, 0.0), pf(0.0265, 0.0), pf(0.0265, 0.070), pf(0.022, 0.082), pf(0.012, 0.092), pf(0.0, 0.092)], hi.sub(d.mul(0.104)), d, 40), .Chrome)
+        let e1 = d.cross(ZUP).unit()
+        let e2 = d.cross(e1)
+        let coil: Vec<bloodshot.V3> = []
+        for i in 0..211 {
+            let u = i.to_f32() / 210.0
+            let a = u * std.f32.TAU * 8.5
+            coil.push(mixv(lo.add(d.mul(0.1135)), hi.sub(d.mul(0.1055)), u).add(e1.mul(0.0205 * std.f32.cos(a))).add(e2.mul(0.0205 * std.f32.sin(a))))
+        }
+        put(mut k, mut g, tube(coil.view_of(), 0.0036, 420), .Chrome)
+    }
+
+    k.now = FORK
+    for s in [-1.0f32, 1.0f32] {
+        let z = 0.098 * s
+        let u = leg(1.0, z).sub(leg(0.0, z))
+        put(mut k, mut g, rod(leg(0.20, z), leg(0.675, z), 0.0168, 0.002), .Chrome)
+        put(mut k, mut g, turned([pf(0.0, -0.030), pf(0.014, -0.030), pf(0.021, -0.020), pf(0.022, 0.020), pf(0.0235, 0.060), pf(0.0235, 0.250), pf(0.0265, 0.256), pf(0.0265, 0.280), pf(0.023, 0.286), pf(0.0, 0.286)], leg(0.0, z), u, 48), .Alloy)
+        // Rubber gaiter between slider and lower yoke.
+        let folds: Vec<bloodshot.Profile3D> = [pf(0.0, 0.0)]
+        for i in 0..67 { folds.push(pf(0.0245 - 0.003 * i.to_f32() / 66.0 + 0.0028 * std.f32.cos(i.to_f32() * 1.5708), 0.0017 * i.to_f32())) }
+        folds.push(pf(0.0, 0.1125))
+        put(mut k, mut g, turned(folds.view_of(), leg(0.284, z), u, 48), .Rubber)
+        put(mut k, mut g, turned([pf(0.0, 0.0), pf(0.0155, 0.0), pf(0.0155, 0.006), pf(0.011, 0.010), pf(0.0, 0.010)], leg(0.674, z), u, 6), .Chrome)
+        put(mut k, mut g, turned([pf(0.0, 0.0), pf(0.017, 0.0), pf(0.017, 0.003), pf(0.0125, 0.004), pf(0.0125, 0.013), pf(0.0, 0.013)], AF.add(v(0.0, 0.0, 0.117 * s)), v(0.0, 0.0, s), 6), .Steel)
+    }
+    for q in [0.410f32, 0.637f32] {
+        let c = mixv(leg(q, 0.0), steer(q), 0.45)
+        put(mut k, mut g, cast([
+            add(Solid.Rod { a: leg(q - 0.014, 0.098), b: leg(q + 0.014, 0.098), r: 0.026 }, 0.0), add(Solid.Rod { a: leg(q - 0.014, -0.098), b: leg(q + 0.014, -0.098), r: 0.026 }, 0.001)
+            add(Solid.Rod { a: steer(q - 0.013), b: steer(q + 0.013), r: 0.031 }, 0.001), add(Solid.Pill { a: leg(q, 0.098), b: steer(q), r: 0.0125 }, 0.022), add(Solid.Pill { a: leg(q, -0.098), b: steer(q), r: 0.0125 }, 0.022)
+            add(Solid.Pill { a: leg(q, -0.098), b: leg(q, 0.098), r: 0.010 }, 0.016)
+        ], c.sub(v(0.09, 0.07, 0.14)), c.add(v(0.09, 0.07, 0.14)), 0.0018)?, .Alloy)
+    }
+    put(mut k, mut g, rod(steer(0.400), steer(0.655), 0.0125, 0.001), .Steel)
+    put(mut k, mut g, turned([pf(0.0, 0.0), pf(0.019, 0.0), pf(0.021, 0.004), pf(0.021, 0.008), pf(0.0, 0.014)], steer(0.648), steer(1.0).sub(steer(0.0)), 6), .Chrome)
+
+    // Engine: an air-cooled upright twin.
+    k.now = CRANKCASE
+    put(mut k, mut g, cast([
+        add(Solid.Rod { a: v(0.090, 0.315, -0.092), b: v(0.090, 0.315, 0.092), r: 0.104 }, 0.0), add(Solid.Box { c: v(0.082, 0.372, 0.0), half: v(0.092, 0.040, 0.088), r: 0.014 }, 0.022)
+        add(Solid.Rod { a: v(-0.112, 0.335, -0.086), b: v(-0.112, 0.335, 0.086), r: 0.076 }, 0.020), add(Solid.Box { c: v(-0.02, 0.300, 0.0), half: v(0.085, 0.058, 0.082), r: 0.012 }, 0.022)
+        add(Solid.Box { c: v(0.090, 0.226, 0.0), half: v(0.062, 0.018, 0.058), r: 0.008 }, 0.012), add(Solid.Box { c: v(0.196, 0.337, 0.0), half: v(0.022, 0.020, 0.096), r: 0.006 }, 0.012)
+        add(Solid.Box { c: v(-0.1750, 0.335, 0.0), half: v(0.026, 0.022, 0.105), r: 0.006 }, 0.012), carve(Solid.Box { c: v(0.090, 0.315, 0.0), half: v(0.15, 0.15, 0.0012), r: 0.0 }, 0.002)
+        add(Solid.Rod { a: v(0.090, 0.315, -0.088), b: v(0.090, 0.315, 0.088), r: 0.1015 }, 0.001), add(Solid.Box { c: v(-0.01, 0.315, 0.0), half: v(0.14, 0.05, 0.08), r: 0.01 }, 0.002)
+    ], v(-0.23, 0.19, -0.13), v(0.24, 0.43, 0.13), 0.0022)?, .Cast)
+    for s in [-1.0f32, 1.0f32] { put(mut k, mut g, rod(v(-0.135, 0.400, 0.030 * s), v(-0.135, 0.416, 0.030 * s), 0.013, 0.002), .Alloy) }
+
+    k.now = BARREL
+    let melt: Vec<Melt> = [add(Solid.Fins { c: v(0.078, 0.478, 0.0), half: v(0.076, 0.066, 0.108), core: v(0.056, 0.070, 0.088), pitch: 0.0132, thick: 0.0042 }, 0.0), add(Solid.Box { c: v(0.078, 0.411, 0.0), half: v(0.072, 0.007, 0.096), r: 0.003 }, 0.003)]
+    put(mut k, mut g, cast(move melt, v(-0.01, 0.398, -0.118), v(0.166, 0.556, 0.118), 0.0014)?, .Iron)
+    for x in [0.168f32, -0.012f32] { put(mut k, mut g, rod(v(x, 0.398, 0.0), v(x, 0.640, 0.0), 0.0120, 0.001), .Chrome) }
+
+    k.now = HEAD
+    put(mut k, mut g, cast([
+        add(Solid.Fins { c: v(0.078, 0.592, 0.0), half: v(0.080, 0.042, 0.112), core: v(0.056, 0.045, 0.090), pitch: 0.0140, thick: 0.0046 }, 0.0)
+        add(Solid.Rod { a: v(0.120, 0.655, -0.088), b: v(0.120, 0.655, 0.088), r: 0.0265 }, 0.010), add(Solid.Rod { a: v(0.036, 0.655, -0.088), b: v(0.036, 0.655, 0.088), r: 0.0265 }, 0.010)
+        add(Solid.Rod { a: v(0.14, 0.600, 0.055), b: v(0.172, 0.596, 0.058), r: 0.0265 }, 0.006), add(Solid.Rod { a: v(0.14, 0.600, -0.055), b: v(0.172, 0.596, -0.058), r: 0.0265 }, 0.006)
+        add(Solid.Rod { a: v(0.02, 0.606, 0.052), b: v(-0.028, 0.606, 0.052), r: 0.0235 }, 0.006), add(Solid.Rod { a: v(0.02, 0.606, -0.052), b: v(-0.028, 0.606, -0.052), r: 0.0235 }, 0.006)
+    ], v(-0.05, 0.540, -0.122), v(0.19, 0.695, 0.122), 0.0015)?, .Alloy)
+    for s in [-1.0f32, 1.0f32] {
+        for x in [0.120f32, 0.036f32] {
+            put(mut k, mut g, turned([pf(0.0, 0.0), pf(0.022, 0.0), pf(0.022, 0.006), pf(0.014, 0.010), pf(0.0, 0.011)], v(x, 0.655, 0.085 * s), v(0.0, 0.0, s), 32), .Alloy)
+            bolt(mut k, mut g, v(x, 0.655, 0.097 * s), v(0.0, 0.0, s), 0.0045)
+        }
+        // Spark plug and cap.
+        put(mut k, mut g, rod(v(0.078, 0.618, 0.100 * s), v(0.083, 0.640, 0.136 * s), 0.0062, 0.001), .White)
+        put(mut k, mut g, rod(v(0.0815, 0.633, 0.124 * s), v(0.0865, 0.655, 0.160 * s), 0.0095, 0.003), .Rubber)
+    }
+    for x in [0.145f32, 0.010f32] { for z in [-0.050f32, 0.0f32, 0.050f32] { bolt(mut k, mut g, v(x, 0.641, z), v(0.0, 1.0, 0.0), 0.006) } }
+
+    k.now = TIMING_COVER
+    put(mut k, mut g, cast([
+        add(Solid.Rod { a: v(0.090, 0.318, 0.080), b: v(0.090, 0.318, 0.116), r: 0.066 }, 0.0), add(Solid.Rod { a: v(0.018, 0.382, 0.080), b: v(0.018, 0.382, 0.116), r: 0.034 }, 0.040)
+        add(Solid.Rod { a: v(0.140, 0.386, 0.080), b: v(0.140, 0.386, 0.116), r: 0.026 }, 0.040), add(Solid.Rod { a: v(0.030, 0.372, 0.110), b: v(0.030, 0.372, 0.121), r: 0.026 }, 0.004)
+        add(Solid.Rod { a: v(-0.112, 0.335, 0.078), b: v(-0.112, 0.335, 0.114), r: 0.070 }, 0.002), carve(Solid.Rod { a: v(0.030, 0.372, 0.119), b: v(0.030, 0.372, 0.13), r: 0.020 }, 0.002)
+    ], v(-0.20, 0.24, 0.07), v(0.18, 0.43, 0.13), 0.0018)?, .Alloy)
+    for p in [v(0.090, 0.262, 0.1155), v(0.142, 0.300, 0.1155), v(0.150, 0.392, 0.1155), v(0.000, 0.396, 0.1155), v(0.036, 0.300, 0.1155), v(-0.070, 0.378, 0.1135), v(-0.160, 0.368, 0.1135), v(-0.155, 0.298, 0.1135), v(-0.085, 0.280, 0.1135)] { bolt(mut k, mut g, p, ZUP, 0.0042) }
+
+    k.now = PRIMARY_COVER
+    put(mut k, mut g, cast([
+        add(Solid.Rod { a: v(0.095, 0.315, -0.140), b: v(0.095, 0.315, -0.086), r: 0.075 }, 0.0), add(Solid.Rod { a: v(-0.105, 0.335, -0.140), b: v(-0.105, 0.335, -0.086), r: 0.088 }, 0.070)
+        add(Solid.Box { c: v(0.0, 0.326, -0.113), half: v(0.10, 0.060, 0.026), r: 0.004 }, 0.020), add(Solid.Rod { a: v(-0.105, 0.335, -0.147), b: v(-0.105, 0.335, -0.130), r: 0.052 }, 0.006)
+    ], v(-0.21, 0.23, -0.16), v(0.19, 0.44, -0.07), 0.0020)?, .Alloy)
+    for p in [v(0.135, 0.365, -0.1395), v(0.148, 0.285, -0.1395), v(0.06, 0.262, -0.1395), v(-0.170, 0.290, -0.1395), v(-0.168, 0.380, -0.1395), v(0.03, 0.376, -0.1395)] { bolt(mut k, mut g, p, v(0.0, 0.0, -1.0), 0.0042) }
+
+    k.now = CARBURETTORS
+    for s in [-1.0f32, 1.0f32] {
+        let z = 0.052 * s
+        put(mut k, mut g, cast([
+            add(Solid.Rod { a: v(-0.026, 0.606, z), b: v(-0.100, 0.606, z), r: 0.0205 }, 0.0), add(Solid.Rod { a: v(-0.062, 0.585, z), b: v(-0.062, 0.672, z), r: 0.0195 }, 0.006)
+            add(Solid.Rod { a: v(-0.062, 0.545, z), b: v(-0.062, 0.588, z), r: 0.0235 }, 0.005), add(Solid.Box { c: v(-0.031, 0.606, z), half: v(0.004, 0.018, 0.031), r: 0.003 }, 0.002)
+            add(Solid.Rod { a: v(-0.062, 0.535, z), b: v(-0.062, 0.55, z), r: 0.009 }, 0.002)
+        ], v(-0.11, 0.525, z - 0.040), v(-0.018, 0.682, z + 0.040), 0.0014)?, .Cast)
+        put(mut k, mut g, turned([pf(0.0, 0.0), pf(0.021, 0.0), pf(0.021, 0.008), pf(0.016, 0.012), pf(0.008, 0.014), pf(0.006, 0.022), pf(0.0, 0.022)], v(-0.062, 0.670, z), v(0.0, 1.0, 0.0), 32), .Alloy)
+        put(mut k, mut g, turned([pf(0.016, 0.0), pf(0.0195, 0.0), pf(0.0195, 0.014), pf(0.023, 0.028), pf(0.031, 0.038), pf(0.032, 0.040), pf(0.030, 0.0405), pf(0.021, 0.030), pf(0.016, 0.014), pf(0.016, 0.0)], v(-0.096, 0.606, z), v(-1.0, 0.0, 0.0), 48), .Chrome)
+    }
+
+    k.now = EXHAUST
+    for s in [-1.0f32, 1.0f32] {
+        put(mut k, mut g, tube([v(0.160, 0.598, 0.057 * s), v(0.215, 0.588, 0.066 * s), v(0.268, 0.535, 0.098 * s), v(0.292, 0.440, 0.136 * s), v(0.290, 0.330, 0.158 * s), v(0.255, 0.240, 0.170 * s), v(0.170, 0.205, 0.174 * s), v(0.0, 0.203, 0.176 * s), v(-0.18, 0.207, 0.180 * s), v(-0.285, 0.217, 0.183 * s)][..], 0.0190, 220), .Chrome)
+        put(mut k, mut g, turned([pf(0.0, 0.0), pf(0.030, 0.0), pf(0.031, 0.004), pf(0.031, 0.016), pf(0.029, 0.020), pf(0.0, 0.020)], v(0.166, 0.597, 0.0575 * s), v(0.98, -0.12, 0.14 * s), 40), .Chrome)
+        let a = v(-0.262, 0.2155, 0.1825 * s)
+        let d = v(-0.985, 0.165, 0.012 * s).unit()
+        put(mut k, mut g, turned([pf(0.0, 0.0), pf(0.0215, 0.0), pf(0.0225, 0.004), pf(0.0225, 0.034), pf(0.026, 0.045), pf(0.049, 0.400), pf(0.050, 0.412), pf(0.047, 0.424), pf(0.032, 0.480), pf(0.030, 0.480), pf(0.030, 0.440), pf(0.0, 0.430)], a, d, 64), .Chrome)
+        put(mut k, mut g, turned([pf(0.0225, 0.0), pf(0.0265, 0.0), pf(0.0265, 0.014), pf(0.0225, 0.014), pf(0.0225, 0.0)], a.add(d.mul(0.014)), d, 40), .Steel)
+        // Hangers hold the silencer and the pipe to the frame.
+        put(mut k, mut g, tube([a.add(d.mul(0.10)), v(-0.300, 0.268, 0.150 * s), v(-0.243, 0.303, 0.120 * s)][..], 0.0055, 20), .Steel)
+        put(mut k, mut g, tube([v(0.10, 0.203, 0.170 * s), v(0.10, 0.184, 0.120 * s)][..], 0.0060, 6), .Steel)
+    }
+
+    let tank = body_cuts()
+    k.now = TANK_MOUNTS
+    for s in [-1.0f32, 1.0f32] { for x in [0.245f32, 0.045f32] { put(mut k, mut g, rod(v(x, 0.720, 0.0880 * s), v(x, low_at(tank.view_of(), x, 0.0780 * 1.03) + 0.004, 0.0760 * s), 0.0150, 0.002), .Rubber) } }
+
+    k.now = TANK
+    put(mut k, mut g, skin(tank.view_of(), 0.10, 160), .Paint)
+    k.now = STRIPES
+    for s in [-1.0f32, 1.0f32] {
+        put(mut k, mut g, stripe_on(tank.view_of(), 0.10, 0.345, -0.085, 0.02, 0.30, 0.0032, s), .Gold)
+        put(mut k, mut g, stripe_on(tank.view_of(), 0.10, 0.335, -0.070, -0.34, 0.10, 0.0032, s), .Gold)
+    }
+    k.now = TANK_CAP
+    let capy = top_at(tank.view_of(), 0.205, 0.0)
+    put(mut k, mut g, turned([pf(0.0, -0.006), pf(0.038, -0.006), pf(0.038, 0.004), pf(0.034, 0.006), pf(0.034, 0.014), pf(0.030, 0.019), pf(0.0, 0.022)], v(0.205, capy, 0.0), v(0.0, 1.0, 0.0), 64), .Chrome)
+    put_at(mut k, mut g, box(0.062, 0.006, 0.012, 0.002), spot(v(0.205, capy + 0.0225, 0.0)), .Chrome)
+
+    let tail = tail_cuts()
+    k.now = TAIL_UNIT
+    put(mut k, mut g, skin(tail.view_of(), 0.06, 128), .Paint)
+    k.now = SEAT
+    // Two seats made for the same base: a ribbed one in brown leather and a smooth, thicker one in black.
+    if seat == 0u32 { put(mut k, mut g, skin_uv(pad_on(tail.view_of(), Pad { from: -0.1140, to: -0.588, half: 0.108, thick: 0.050, ribs: 13.0, rise: 0.016 })), .Leather) }
+    else if seat == 1u32 { put(mut k, mut g, skin_uv(pad_on(tail.view_of(), Pad { from: -0.1140, to: -0.588, half: 0.110, thick: 0.058, ribs: 3.0, rise: 0.022 })), .LeatherBlack) }
+
+    k.now = HANDLEBARS
+    for s in [-1.0f32, 1.0f32] {
+        let c = leg(0.598, 0.098 * s)
+        let u = leg(1.0, 0.0).sub(leg(0.0, 0.0))
+        put(mut k, mut g, turned([pf(0.0, 0.0), pf(0.0245, 0.0), pf(0.0255, 0.002), pf(0.0255, 0.024), pf(0.0245, 0.026), pf(0.0, 0.026)], c.sub(u.mul(0.013)), u, 40), .Alloy)
+        put(mut k, mut g, tube([c.add(v(0.020, 0.0, 0.006 * s)), c.add(v(0.012, 0.002, 0.050 * s)), c.add(v(-0.010, -0.004, 0.140 * s)), c.add(v(-0.040, -0.014, 0.235 * s))][..], 0.0110, 40), .Chrome)
+        put(mut k, mut g, tube([c.add(v(-0.0095, -0.0038, 0.138 * s)), c.add(v(-0.0415, -0.0145, 0.240 * s))][..], 0.0160, 8), .Grip)
+        // Lever, its pivot and a bar-end ball.
+        put_at(mut k, mut g, box(0.030, 0.022, 0.024, 0.006), spot(c.add(v(0.012, -0.001, 0.112 * s))), .Alloy)
+        put(mut k, mut g, tube([c.add(v(0.022, -0.001, 0.110 * s)), c.add(v(0.046, -0.006, 0.150 * s)), c.add(v(0.014, -0.018, 0.236 * s))][..], 0.0048, 30), .Chrome)
+        put_at(mut k, mut g, bloodshot.Mesh3D.icosphere(0.0075, 3u32), spot(c.add(v(0.014, -0.018, 0.238 * s))), .Chrome)
+    }
+
+    k.now = HEADLAMP
+    let lo = v(0.508, 0.806, 0.0)
+    let fwd = v(1.0, 0.0, 0.0)
+    put(mut k, mut g, turned([pf(0.0, -0.022), pf(0.024, -0.021), pf(0.052, -0.014), pf(0.071, 0.004), pf(0.081, 0.035), pf(0.083, 0.062), pf(0.0, 0.062)], lo, fwd, 80), .FrameBlack)
+    put(mut k, mut g, turned([pf(0.070, 0.058), pf(0.085, 0.058), pf(0.088, 0.064), pf(0.087, 0.074), pf(0.080, 0.081), pf(0.076, 0.079), pf(0.074, 0.060), pf(0.070, 0.058)], lo, fwd, 80), .Chrome)
+    put(mut k, mut g, turned([pf(0.0, 0.058), pf(0.0765, 0.058), pf(0.0765, 0.072), pf(0.060, 0.080), pf(0.035, 0.085), pf(0.0, 0.087)], lo, fwd, 80), .Glass)
+    for s in [-1.0f32, 1.0f32] {
+        put_at(mut k, mut g, box(0.050, 0.030, 0.006, 0.002), spot(v(0.522, 0.800, 0.0795 * s)), .FrameBlack)
+        put(mut k, mut g, turned([pf(0.0, 0.0), pf(0.0225, 0.0), pf(0.0225, 0.028), pf(0.0, 0.028)], leg(0.520, 0.098 * s), leg(1.0, 0.0).sub(leg(0.0, 0.0)), 40), .FrameBlack)
+        bolt(mut k, mut g, v(0.536, 0.800, 0.0835 * s), v(0.0, 0.0, s), 0.006)
+    }
+
+    k.now = CLOCKS
+    let face = v(-0.42, 0.908, 0.0).unit()
+    put_at(mut k, mut g, box(0.060, 0.004, 0.150, 0.0015), tilt(leg(0.668, 0.0).add(v(0.012, -0.006, 0.0)), 0.433), .FrameBlack)
+    for s in [-1.0f32, 1.0f32] {
+        let o = leg(0.668, 0.0437 * s).add(v(0.014, -0.006, 0.0))
+        put(mut k, mut g, turned([pf(0.0, 0.0), pf(0.030, 0.0), pf(0.036, 0.008), pf(0.037, 0.040), pf(0.0, 0.040)], o, face, 56), .FrameBlack)
+        put(mut k, mut g, turned([pf(0.033, 0.036), pf(0.040, 0.036), pf(0.040, 0.043), pf(0.037, 0.046), pf(0.033, 0.044), pf(0.033, 0.036)], o, face, 56), .Chrome)
+        put(mut k, mut g, turned([pf(0.0, 0.036), pf(0.0345, 0.036), pf(0.0345, 0.0405), pf(0.0, 0.0410)], o, face, 56), .Dial)
+        let x = face.cross(ZUP).unit()
+        for i in 0..11 {
+            let a = -0.75 + i.to_f32() * 0.464
+            let r = ZUP.mul(std.f32.cos(a)).add(x.mul(std.f32.sin(a)))
+            let p = o.add(face.mul(0.0408)).add(r.mul(0.0280))
+            put(mut k, mut g, rod(p, p.add(r.mul(0.0045)), 0.0007, 0.0001), .White)
+        }
+        let n = x.mul(-0.8).add(ZUP.mul(-0.6)).unit()
+        put(mut k, mut g, rod(o.add(face.mul(0.0410)).sub(n.mul(0.006)), o.add(face.mul(0.0410)).add(n.mul(0.024)), 0.0009, 0.0002), .White)
+    }
+
+    k.now = GUARD_FRONT
+    put(mut k, mut g, guard(AF, 0.345, 0.052, 0.75, 2.45), .Paint)
+    for s in [-1.0f32, 1.0f32] {
+        put(mut k, mut g, tube([v(AF.x + 0.342 * std.f32.cos(1.98), AF.y + 0.325 * std.f32.sin(1.98), 0.046 * s), leg(0.262, 0.072 * s)][..], 0.0050, 12), .Chrome)
+        put(mut k, mut g, tube([v(AF.x + 0.326 * std.f32.cos(0.95), AF.y + 0.326 * std.f32.sin(0.95), 0.047 * s), v(AF.x + 0.10, AF.y + 0.13, 0.078 * s), leg(0.020, 0.082 * s)][..], 0.0045, 30), .Chrome)
+    }
+    k.now = GUARD_REAR
+    put(mut k, mut g, guard(AR, 0.346, 0.060, 0.95, 2.45), .Paint)
+    for s in [-1.0f32, 1.0f32] { put(mut k, mut g, tube([v(-0.60, 0.660, 0.030 * s), v(-0.60, 0.672, 0.070 * s), v(-0.60, 0.690, 0.094 * s)][..], 0.0060, 16), .Steel) }
+
+    k.now = OIL_TANK
+    put(mut k, mut g, cast([add(Solid.Box { c: v(-0.345, 0.578, 0.080), half: v(0.060, 0.080, 0.022), r: 0.018 }, 0.0), add(Solid.Rod { a: v(-0.330, 0.64, 0.080), b: v(-0.330, 0.668, 0.080), r: 0.014 }, 0.004)], v(-0.42, 0.48, 0.05), v(-0.27, 0.68, 0.11), 0.0018)?, .Paint)
+    put(mut k, mut g, turned([pf(0.0, 0.0), pf(0.017, 0.0), pf(0.018, 0.003), pf(0.018, 0.009), pf(0.0, 0.012)], v(-0.330, 0.664, 0.080), v(0.0, 1.0, 0.0), 40), .Chrome)
+    put(mut k, mut g, rod(v(-0.300, 0.560, 0.090), v(-0.276, 0.560, 0.108), 0.007, 0.001), .Steel)
+    put(mut k, mut g, tube([v(-0.345, 0.502, 0.075), v(-0.320, 0.455, 0.070), v(-0.235, 0.430, 0.060), v(-0.150, 0.402, 0.050)][..], 0.0060, 30), .Rubber)
+
+    k.now = FOOTRESTS
+    for s in [-1.0f32, 1.0f32] {
+        put_at(mut k, mut g, box(0.110, 0.050, 0.007, 0.003), tilt(v(-0.295, 0.395, 0.1315 * s), -0.15), .Alloy)
+        put(mut k, mut g, rod(v(-0.262, 0.400, 0.112 * s), v(-0.262, 0.400, 0.138 * s), 0.009, 0.002), .Steel)
+        put(mut k, mut g, rod(v(-0.330, 0.388, 0.132 * s), v(-0.330, 0.388, 0.215 * s), 0.0085, 0.002), .Steel)
+        put(mut k, mut g, rod(v(-0.330, 0.388, 0.146 * s), v(-0.330, 0.388, 0.214 * s), 0.0130, 0.003), .Rubber)
+        put(mut k, mut g, tube([v(-0.262, 0.400, 0.138 * s), v(-0.215, 0.440, 0.150 * s), v(-0.190, 0.448, 0.152 * s)][..], 0.0055, 20), .Chrome)
+        put(mut k, mut g, rod(v(-0.190, 0.448, 0.148 * s), v(-0.190, 0.448, 0.182 * s), 0.0080, 0.002), .Rubber)
+    }
+
+    k.now = CHAIN
+    let o0 = v(-0.150, 0.335, -0.070)
+    let o1 = v(AR.x, AR.y, -0.070)
+    let r0: f32 = 0.040
+    let r1: f32 = 0.0895
+    let d = o1.sub(o0)
+    let dist = d.length()
+    let base = std.f32.atan2(d.y, d.x)
+    let lean = std.f32.acos((r0 - r1) / dist)
+    let link = g.add(box(0.0118, 0.0090, 0.0100, 0.0022))
+    let straight = std.f32.sqrt(dist * dist - (r1 - r0) * (r1 - r0))
+    // Around both sprockets, one link every half inch.
+    let arc0 = std.f32.TAU - 2.0 * lean
+    let arc1 = 2.0 * lean
+    let total = 2.0 * straight + r0 * arc0 + r1 * arc1
+    let n = (total / 0.0127).to_u32()
+    for i in 0u32..n {
+        let s = i.to_f32() / n.to_f32() * total
+        let a_up = base - lean
+        let a_lo = base + lean
+        let p = o0
+        let ang: f32 = 0.0
+        if s < straight {
+            let f = s / straight
+            let pa = o0.add(v(r0 * std.f32.cos(a_up), r0 * std.f32.sin(a_up), 0.0))
+            let pb = o1.add(v(r1 * std.f32.cos(a_up), r1 * std.f32.sin(a_up), 0.0))
+            p = mixv(pa, pb, f)
+            ang = std.f32.atan2(pb.y - pa.y, pb.x - pa.x)
+        } else if s < straight + r1 * arc1 {
+            let a = a_up + (s - straight) / r1
+            p = o1.add(v(r1 * std.f32.cos(a), r1 * std.f32.sin(a), 0.0))
+            ang = a + 1.5708
+        } else if s < 2.0 * straight + r1 * arc1 {
+            let f = (s - straight - r1 * arc1) / straight
+            let pa = o1.add(v(r1 * std.f32.cos(a_lo), r1 * std.f32.sin(a_lo), 0.0))
+            let pb = o0.add(v(r0 * std.f32.cos(a_lo), r0 * std.f32.sin(a_lo), 0.0))
+            p = mixv(pa, pb, f)
+            ang = std.f32.atan2(pb.y - pa.y, pb.x - pa.x)
+        } else {
+            let a = a_lo + (s - 2.0 * straight - r1 * arc1) / r0
+            p = o0.add(v(r0 * std.f32.cos(a), r0 * std.f32.sin(a), 0.0))
+            ang = a + 1.5708
+        }
+        again(mut k, link, tilt(p, ang).scaled(1.12, 1.0, if i % 2u32 == 0u32 { 1.0 } else { 0.72 }), .Steel)
+    }
+    put(mut k, mut g, rod(v(o0.x, o0.y, -0.082), v(o0.x, o0.y, -0.060), 0.037, 0.003), .Steel)
+
+    k.now = TAIL_LAMP
+    put(mut k, mut g, turned([pf(0.0, 0.0), pf(0.028, 0.0), pf(0.030, 0.004), pf(0.030, 0.016), pf(0.0, 0.016)], v(-0.806, 0.774, 0.0), v(-1.0, 0.05, 0.0), 48), .Chrome)
+    put(mut k, mut g, turned([pf(0.0, 0.014), pf(0.027, 0.014), pf(0.026, 0.026), pf(0.018, 0.033), pf(0.0, 0.036)], v(-0.806, 0.774, 0.0), v(-1.0, 0.05, 0.0), 48), .Red)
+
+    k.now = CABLES
+    let right = leg(0.598, 0.098)
+    put(mut k, mut g, tube([right.add(v(0.018, 0.0, 0.106)), v(0.535, 0.845, 0.165), v(0.620, 0.740, 0.145), v(0.690, 0.585, 0.125), v(0.736, 0.475, 0.088), v(0.739, 0.4150, 0.0670)][..], 0.0030, 90), .Rubber)
+    for s in [-1.0f32, 1.0f32] {
+        put(mut k, mut g, tube([v(0.0865, 0.655, 0.158 * s), v(0.075, 0.690, 0.150 * s), v(0.030, 0.708, 0.122 * s), v(0.000, 0.716, 0.100 * s)][..], 0.0034, 40), .Rubber)
+        put(mut k, mut g, tube([v(-0.062, 0.690, 0.052 * s), v(-0.045, 0.712, 0.050 * s), v(0.02, 0.716, 0.045 * s), v(0.20, 0.712, 0.045 * s), v(0.310, 0.700, 0.078 * s), v(0.400, 0.735, 0.096 * s), v(0.430, 0.800, 0.122 * s), v(0.440, 0.850, 0.165 * s), v(0.4655, 0.8565, 0.196 * s)][..], 0.0028, 70), .Rubber)
+    }
+
+    k.now = KICKSTART
+    put(mut k, mut g, rod(v(-0.150, 0.350, 0.110), v(-0.150, 0.350, 0.140), 0.011, 0.002), .Chrome)
+    put(mut k, mut g, tube([v(-0.150, 0.350, 0.134), v(-0.172, 0.420, 0.139), v(-0.205, 0.512, 0.142), v(-0.208, 0.540, 0.143)][..], 0.0068, 30), .Chrome)
+    put(mut k, mut g, rod(v(-0.208, 0.540, 0.138), v(-0.208, 0.540, 0.205), 0.0085, 0.002), .Rubber)
+
+    // Centre stand, down: two legs on a shaft under the lower frame rail, with a foot at each side.
+    k.now = STAND
+    put(mut k, mut g, rod(v(-0.14, 0.1645, -0.092), v(-0.14, 0.1645, 0.092), 0.0095, 0.001), .FrameBlack)
+    for s in [-1.0f32, 1.0f32] {
+        put(mut k, mut g, tube([v(-0.14, 0.1645, 0.078 * s), v(-0.137, 0.110, 0.092 * s), v(-0.132, 0.040, 0.128 * s), v(-0.130, 0.0115, 0.148 * s), v(-0.130, 0.0110, 0.185 * s)][..], 0.0110, 40), .FrameBlack)
+    }
+    put(mut k, mut g, rod(v(-0.137, 0.100, -0.096), v(-0.137, 0.100, 0.096), 0.0075, 0.001), .FrameBlack)
+    move k
+}
+
+pub struct World { priv items: Vec<Item>, priv maps: Maps, priv sand: bloodshot.Map3D, priv sand_n: bloodshot.Map3D, priv room: bloodshot.MeshId, priv card: bloodshot.MeshId, priv ids: bool, priv close: u32 }
+
+priv fn heading(t: f32) -> f32 {
+    let a = mixf(-0.62, 0.0, part(t, 4.0, 34.0))
+    a = a + 0.16 * part(t, 40.0, 74.0)
+    a = a + (2.30 - 0.16) * part(t, 82.0, 118.0)
+    a + (std.f32.TAU - 0.62 - 2.30) * part(t, 124.0, 166.0)
+}
+priv fn lift(t: f32) -> f32 { part(t, 40.0, 72.0) * (1.0 - part(t, 82.0, 112.0)) }
+priv fn pale(t: f32) -> f32 { part(t, 44.0, 70.0) * (1.0 - part(t, 84.0, 108.0)) }
+/// What stays still in the picture goes around the machine instead.
+priv fn round(p: bloodshot.V3, a: f32) -> bloodshot.V3 { v(p.x * std.f32.cos(a) - p.z * std.f32.sin(a), p.y, p.x * std.f32.sin(a) + p.z * std.f32.cos(a)) }
+
+impl bloodshot.Painter for World {
+    fn draw(r: World, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v0: ui.View<bloodshot.PreviewMsg>) {
+        v0.stack("scene", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v =>
+            let t = bloodshot.secs(sample.t_ns)
+            let a = heading(t)
+            let eye = round(v(0.85, 1.55, 9.4), a)
+            let aim = round(v(0.85, 1.00, 0.0), a)
+            stage.scene3d.begin(bloodshot.Camera3D.photograph(eye, aim, 9.2, 0.24, 0.62, 16.0), bloodshot.Trace3D { spp: 32u32, bounces: 7u32, environment: v(0.20, 0.19, 0.17), exposure: 1.42 })
+            let up = lift(t)
+            let g = pale(t)
+            let big = bloodshot.Transform3D {}.scaled(2.0, 2.0, 2.0)
+            for it in r.items {
+                if r.ids {
+                    stage.scene3d.instance(it.mesh, big.compose(it.at), bloodshot.Material3D { albedo: v(it.part.to_f32() / 255.0, 0.0, 0.0) })
+                    continue
+                }
+                let free = it.part == TANK || it.part == TAIL_UNIT || it.part == SEAT || it.part == STRIPES || it.part == TANK_CAP || it.part == TAIL_LAMP
+                let at = it.at
+                if free { at = bloodshot.Transform3D.at(v(0.0, 0.27 * up, 0.0)).compose(at) }
+                let m = look(it.look, r.maps)
+                stage.scene3d.instance(it.mesh, big.compose(at), if free { bloodshot.Material3D { matte_group: 1u8, ..move m } } else if g > 0.0 { ghosted(move m, g) } else { bloodshot.Material3D { matte_group: 1u8, ..move m } })
+            }
+            if r.ids { return }
+            stage.scene3d.instance(r.room, bloodshot.Transform3D {}.rotated_about(v(0.0, 1.0, 0.0), -a), bloodshot.Material3D {
+                albedo: bloodshot.V3.srgb(240u8, 217u8, 178u8), roughness: 0.95, albedo_map: r.sand, normal_map: r.sand_n, triplanar_scale: 0.14, normal_strength: 0.5
+            })
+            let o = v(0.0, 0.8, 0.0)
+            let y = v(0.0, 1.0, 0.0)
+            stage.scene3d.area_light(r.card, round(v(-4.6, 6.2, 5.2), a), o, y, 2.0, 2.0, v(1250.0, 1150.0, 1000.0))
+            stage.scene3d.area_light(r.card, round(v(0.5, 6.4, -1.5), a), o, round(ZUP, a), 6.0, 1.6, v(230.0, 222.0, 205.0))
+            stage.scene3d.area_light(r.card, round(v(6.5, 3.0, 4.5), a), o, y, 2.0, 4.0, v(170.0, 165.0, 160.0))
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { log_contrast: 1.10, bloom_threshold: 1.5, bloom_intensity: 0.04, bloom_radius_px: 14.0, vignette: 0.05 })
+        }
+    }
+}
+
+priv fn film(ids: bool, seat: u32) -> bloodshot.Scene<World> needs { std.sys.Fs, std.sys.Env } fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let kit = build(mut g, seat)?
+    let n: u32 = 1024
+    let fine = bloodshot.fbm_tile(n, n, 60u32, 4u32, 12u32)
+    let broad = bloodshot.fbm_tile(n, n, 6u32, 6u32, 4u32)
+    let dir = std.sys.Env.var("FILM_MATERIALS") ?? "materiales"
+    let _ = std.sys.Fs.read_text("$dir/cuero_envejecido/numeros.txt") catch { _ => fail bloodshot.err(bloodshot.ErrorKind.InvalidInput, "materials not found in $dir") }
+    let flute = bloodshot.fbm_tile(64u32, 64u32, 8u32, 1u32, 3u32)
+    let world = World {
+        items: move kit.items
+        maps: Maps {
+            cast: fine.scale(0.05).to_normal(16.0, .Repeat).upload_normal16(mut g)?
+            hide: mat_load(mut g, "$dir/cuero_envejecido", "real", bloodshot.v3(1.0, 1.0, 1.0))?
+            hide_black: mat_load(mut g, "$dir/cuero_negro", "real", bloodshot.v3(1.0, 1.0, 1.0))?
+            chrome: mat_load(mut g, "$dir/cromo", "real", bloodshot.v3(1.0, 1.0, 1.0))?
+            rubber: mat_load(mut g, "$dir/caucho_negro", "real", bloodshot.v3(1.0, 1.0, 1.0))?
+            grip: mat_load(mut g, "$dir/caucho_textura", "real", bloodshot.v3(1.0, 1.0, 1.0))?
+            flute: flute.scale(0.02).to_normal(4.0, .Repeat).upload_normal16(mut g)?
+        }
+        sand: broad.fma(0.13, 0.90).mul(fine.fma(0.16, 0.90)).clamp(0.0, 1.0).upload_linear(mut g)?
+        sand_n: broad.scale(0.5).add(fine.scale(0.10)).to_normal(10.0, .Repeat).upload_normal16(mut g)?
+        room: g.add(bloodshot.Mesh3D.cyclorama(80.0, 20.0, -16.0, 8.0, 30.0)), card: g.add(bloodshot.Mesh3D.panel()), ids, close: 0u32
+    }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Start")
+    seq.seek(bloodshot.ms(7042))
+    let hd = bloodshot.CanvasSpec.hd1080p60()
+    bloodshot.Scene<World> {
+        title: "Cafe racer", duration_ns: bloodshot.ms(7042), rig: move world, geometry: move g
+        spec: bloodshot.CanvasSpec { fps: bloodshot.Fps(24u32), ..hd }, tl: seq.compile_timeline()?, audio: []
+    }
+}
+priv fn controls(mut p: bloodshot.FilmParams) -> Result<u32, bloodshot.Error> {
+    try {
+        let ids = p.integer(bloodshot.IntParam { name: "ids", initial: 0, min: 0, max: 1, help: "1 paints each part with its number, for the check" })?.to_u32()
+        let seat = p.integer(bloodshot.IntParam { name: "seat", initial: 0, min: 0, max: 2, help: "0 brown and ribbed, 1 black and smooth, 2 none" })?.to_u32()
+        .Ok(ids + 2u32 * seat)
+    } catch { e => .Err(e) }
+}
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        try {
+            let params = bloodshot.FilmParams.parse(std.os.args()) catch { u => return cli.report(u) }
+            params.apply_cli_overrides()?
+            let k = controls(mut params)?
+            let .Some(opts) = params.finish()? else { return 0u8 }
+            let scene = film(k % 2u32 == 1u32, k / 2u32)?
+            bloodshot.run_scene_cli(scene, move opts)
+        } catch { e => { std.sys.Stdio.eprintln("$e"); 1u8 } }
+    }
+}

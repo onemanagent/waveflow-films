@@ -1,0 +1,5 @@
+tint_r 0.86
+tint_g 0.87
+tint_b 0.89
+metal 1.0
+rough 0.04

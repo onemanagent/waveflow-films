@@ -2,7 +2,7 @@
 name: Web tests
 on: { push: { branches: [claude/web-tests], paths: ["films/jobs.json", ".github/workflows/web-tests.yml"] } }
 permissions: { contents: read }
-concurrency: { group: web-tests, cancel-in-progress: true }
+concurrency: { group: "web-tests-${{ github.run_number }}", cancel-in-progress: true }
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -19,7 +19,7 @@ jobs:
         uses: actions/cache@v4
         with: { path: bundle, key: "${{ steps.key.outputs.key }}" }
       - if: steps.cache.outputs.cache-hit != 'true'
-        env: { FILMS: "waveflow3d octo knot moto" }
+        env: { FILMS: "waveflow3d octo knot twin" }
         run: bash scripts/build.sh "$RUNNER_TEMP/build"
   draw:
     needs: build
@@ -45,9 +45,9 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with: { path: out, merge-multiple: true }
-      # One commit with no history, replaced on every run, so the repository does not grow.
+      # One commit with no history, one branch for each run.
       - env: { T: "${{ github.token }}" }
         run: |
-          cd out; git init -q -b claude/web-tests-frames; git add .
+          cd out; git init -q -b claude/web-tests-frames-${{ github.run_number }}; git add .
           git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -qm "Frames of run ${{ github.run_id }}"
-          git push -qf "https://x-access-token:$T@github.com/${{ github.repository }}" claude/web-tests-frames
+          git push -qf "https://x-access-token:$T@github.com/${{ github.repository }}" claude/web-tests-frames-${{ github.run_number }}

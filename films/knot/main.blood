@@ -118,7 +118,7 @@ impl bloodshot.Painter for World {
                 }
                 // Grit and dust leave from the cracks and come back to them.
                 let show = ui.clamp01(c * 1.6) * (0.35 + 0.65 * ui.clamp01(b * 4.0))
-                for i in 0u32..1500u32 {
+                for i in 0u32..(if show < 0.01 { 0u32 } else { 1500u32 }) {
                     let s = r.seeds[(i.to_u64() * 7) % r.seeds.len()].at
                     let from = s.add(v(rnd(i, 11u32) - 0.5, rnd(i, 12u32) - 0.5, rnd(i, 13u32) - 0.5).mul(0.42))
                     let dir = from.unit().add(v(rnd(i, 14u32) - 0.5, rnd(i, 15u32) - 0.5, rnd(i, 16u32) - 0.4).mul(1.5)).unit()
