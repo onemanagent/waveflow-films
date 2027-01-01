@@ -4,15 +4,7 @@
   "size": "1920x1080",
   "spp": 24,
   "frames": 168,
-  "chunk": 21,
-  "set": "cell=90"
- },
- {
-  "film": "twin",
-  "size": "1920x1080",
-  "spp": 24,
-  "frames": 168,
   "chunk": 14,
-  "set": ""
+  "set": "cell=90"
  }
 ]
