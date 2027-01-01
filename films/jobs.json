@@ -1,5 +1,13 @@
 [
  {
+  "film": "scent",
+  "size": "1920x1080",
+  "spp": 24,
+  "frames": 168,
+  "chunk": 9,
+  "set": ""
+ },
+ {
   "film": "again",
   "size": "1920x1080",
   "spp": 24,
