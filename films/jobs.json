@@ -1,10 +1,10 @@
 [
  {
-  "film": "knot",
+  "film": "scent",
   "size": "1920x1080",
   "spp": 24,
   "frames": 168,
-  "chunk": 14,
-  "set": "cell=90"
+  "chunk": 9,
+  "set": ""
  }
 ]

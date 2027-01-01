@@ -1,0 +1,546 @@
+// Perfume bottle made from a technical sheet. Real metres, drawn at scale 20.
+namespace bloodshot.scent
+// Shared modelling kit: every mesh belongs to a named part, and parts are laid on each other, not guessed.
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+priv fn mixv(a: bloodshot.V3, b: bloodshot.V3, t: f32) -> bloodshot.V3 { a.add(b.sub(a).mul(t)) }
+priv fn mixf(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+priv fn ease(x: f32) -> f32 { bloodshot.smoother(ui.clamp01(x)) }
+priv fn part(t: f32, a: f32, b: f32) -> f32 { ease((t * 24.0 - a) / (b - a)) }
+priv fn pf(r: f32, y: f32) -> bloodshot.Profile3D { bloodshot.profile3d(r, y) }
+priv const ZUP: bloodshot.V3 = bloodshot.V3 { x: 0.0, y: 0.0, z: 1.0 }
+
+@derive(Copy)
+priv struct Item { mesh: bloodshot.MeshId, at: bloodshot.Transform3D, look: Look, part: u32 }
+priv struct Kit { items: Vec<Item>, now: u32 }
+priv fn put(mut k: Kit, mut g: bloodshot.Geometry3D, move m: bloodshot.Mesh3D, l: Look) { k.items.push(Item { mesh: g.add(move m), at: bloodshot.Transform3D {}, look: l, part: k.now }) }
+priv fn put_at(mut k: Kit, mut g: bloodshot.Geometry3D, move m: bloodshot.Mesh3D, at: bloodshot.Transform3D, l: Look) { k.items.push(Item { mesh: g.add(move m), at, look: l, part: k.now }) }
+priv fn again(mut k: Kit, mesh: bloodshot.MeshId, at: bloodshot.Transform3D, l: Look) { k.items.push(Item { mesh, at, look: l, part: k.now }) }
+
+/// A smooth line through points.
+priv fn curve(c: [bloodshot.V3], n: u64) -> Vec<bloodshot.V3> {
+    let out: Vec<bloodshot.V3> = []
+    let m = c.len - 1
+    for i in 0..n + 1 {
+        let f = i.to_f32() / n.to_f32() * m.to_f32()
+        let k = std.num.min<u64>(f.to_u64(), m - 1)
+        let u = f - k.to_f32()
+        let p1 = c[k]
+        let p2 = c[k + 1]
+        let p0 = if k == 0 { p1.mul(2.0).sub(p2) } else { c[k - 1] }
+        let p3 = if k + 2 > m { p2.mul(2.0).sub(p1) } else { c[k + 2] }
+        let b = p2.sub(p0).mul(u)
+        let d = p0.mul(2.0).sub(p1.mul(5.0)).add(p2.mul(4.0)).sub(p3).mul(u * u)
+        let e = p1.mul(3.0).sub(p0).sub(p2.mul(3.0)).add(p3).mul(u * u * u)
+        out.push(p1.mul(2.0).add(b).add(d).add(e).mul(0.5))
+    }
+    out
+}
+/// A round tube with closed ends; `taper` is the radius at each end.
+priv fn tube2(c: [bloodshot.V3], r0: f32, r1: f32, n: u64) -> bloodshot.Mesh3D {
+    let p = curve(c, n)
+    let rings: Vec<Vec<bloodshot.V3>> = []
+    let side = ZUP
+    for i in 0..p.len() {
+        let t = (if i + 1 < p.len() { p[i + 1] } else { p[i] }).sub(if i > 0 { p[i - 1] } else { p[i] }).unit()
+        let w = side.sub(t.mul(side.dot(t)))
+        side = if w.length() > 0.05 { w.unit() } else { v(1.0, 0.0, 0.0).sub(t.mul(t.x)).unit() }
+        let up = side.cross(t)
+        let r = mixf(r0, r1, i.to_f32() / (p.len() - 1).to_f32())
+        let ring: Vec<bloodshot.V3> = []
+        for j in 0..20 {
+            let a = j.to_f32() / 20.0 * std.f32.TAU
+            ring.push(p[i].add(side.mul(r * std.f32.cos(a))).add(up.mul(r * std.f32.sin(a))))
+        }
+        rings.push(move ring)
+    }
+    bloodshot.mesh_loft(rings.view_of(), bloodshot.LoftSpec { cap: true })
+}
+priv fn tube(c: [bloodshot.V3], r: f32, n: u64) -> bloodshot.Mesh3D { tube2(c, r, r, n) }
+/// A turned part that runs from a to b; the profile's height is measured from a.
+priv fn turned(path: [bloodshot.Profile3D], a: bloodshot.V3, dir: bloodshot.V3, n: u64) -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D.lathe(path, n)
+    bloodshot.mesh_transform(mut m, bloodshot.Transform3D.align_y(a, dir))
+    m
+}
+priv fn rod(a: bloodshot.V3, b: bloodshot.V3, r: f32, bevel: f32) -> bloodshot.Mesh3D {
+    let h = b.sub(a).length()
+    turned([pf(0.0, 0.0), pf(r - bevel, 0.0), pf(r, bevel), pf(r, h - bevel), pf(r - bevel, h), pf(0.0, h)], a, b.sub(a), 40)
+}
+priv fn box(w: f32, h: f32, d: f32, b: f32) -> bloodshot.Mesh3D { bloodshot.Mesh3D.slab_segs(v(w, h, d), b, 5) }
+priv fn spot(p: bloodshot.V3) -> bloodshot.Transform3D { bloodshot.Transform3D.at(p) }
+priv fn tilt(p: bloodshot.V3, a: f32) -> bloodshot.Transform3D { bloodshot.Transform3D.at(p).rotated_about(ZUP, a) }
+
+/// Cross sections along X: top, bottom, half width, squareness. The same numbers give the skin and what lies on it.
+@derive(Copy)
+priv struct Cut { x: f32, top: f32, low: f32, w: f32, sq: f32 }
+priv fn smooth_cuts(cuts: [Cut], n: u64) -> Vec<Cut> {
+    let ka: Vec<bloodshot.V3> = []
+    let kb: Vec<bloodshot.V3> = []
+    for c in cuts { ka.push(v(c.x, c.top, c.low)); kb.push(v(c.w, c.sq, 0.0)) }
+    let a = curve(ka.view_of(), n)
+    let b = curve(kb.view_of(), n)
+    let out: Vec<Cut> = []
+    for i in 0..a.len() { out.push(Cut { x: a[i].x, top: a[i].y, low: a[i].z, w: std.f32.max(b[i].x, 0.001), sq: std.f32.max(b[i].y, 1.6) }) }
+    out
+}
+priv fn skin(c: [Cut], tuck: f32, m: u64) -> bloodshot.Mesh3D {
+    let rings: Vec<Vec<bloodshot.V3>> = []
+    for q in c {
+        let ring: Vec<bloodshot.V3> = []
+        let cy = 0.5 * (q.top + q.low)
+        let hy = std.f32.max(0.5 * (q.top - q.low), 0.001)
+        let e = 2.0 / q.sq
+        for j in 0..m {
+            let a = j.to_f32() / m.to_f32() * std.f32.TAU
+            let cs = std.f32.cos(a)
+            let sn = std.f32.sin(a)
+            let x = std.f32.pow(std.f32.abs(cs), e) * (if cs < 0.0 { -1.0 } else { 1.0 })
+            let y = std.f32.pow(std.f32.abs(sn), e) * (if sn < 0.0 { -1.0 } else { 1.0 })
+            ring.push(v(q.x, cy + hy * y, q.w * x * (1.0 - tuck * ui.clamp01(-y))))
+        }
+        rings.push(move ring)
+    }
+    bloodshot.mesh_loft(rings.view_of(), bloodshot.LoftSpec { cap: true })
+}
+priv fn cut_at(c: [Cut], x: f32) -> Cut {
+    for i in 0..c.len - 1 {
+        let a = c[i]
+        let b = c[i + 1]
+        if (x - a.x) * (x - b.x) <= 0.0 && std.f32.abs(b.x - a.x) > 1.0e-7 {
+            let u = (x - a.x) / (b.x - a.x)
+            return Cut { x, top: mixf(a.top, b.top, u), low: mixf(a.low, b.low, u), w: mixf(a.w, b.w, u), sq: mixf(a.sq, b.sq, u) }
+        }
+    }
+    c[if std.f32.abs(x - c[0].x) < std.f32.abs(x - c[c.len - 1].x) { 0 } else { c.len - 1 }]
+}
+/// Height of the skin at (x, z).
+priv fn top_at(c: [Cut], x: f32, z: f32) -> f32 {
+    let q = cut_at(c, x)
+    let u = std.f32.min(std.f32.abs(z) / q.w, 1.0)
+    0.5 * (q.top + q.low) + 0.5 * (q.top - q.low) * std.f32.pow(std.f32.max(1.0 - std.f32.pow(u, q.sq), 0.0), 1.0 / q.sq)
+}
+/// Height of the underside at (x, z).
+priv fn low_at(c: [Cut], x: f32, z: f32) -> f32 {
+    let q = cut_at(c, x)
+    q.top + q.low - top_at(c, x, z)
+}
+/// A single upholstered pad whose underside is the skin it lies on. Ribs are stitched in, not separate rolls.
+priv struct Pad { from: f32, to: f32, half: f32, thick: f32, ribs: f32, rise: f32 }
+priv fn pad_on(c: [Cut], p: Pad) -> bloodshot.Mesh3D {
+    let rings: Vec<Vec<bloodshot.V3>> = []
+    let n: u64 = 220
+    let m: u64 = 44
+    for i in 0..n + 1 {
+        let u = i.to_f32() / n.to_f32()
+        let x = mixf(p.from, p.to, u)
+        let q = cut_at(c, x)
+        // Rounded plan: the pad narrows at both ends.
+        let endx = std.f32.min(u, 1.0 - u) * std.f32.abs(p.to - p.from)
+        let round = std.f32.sqrt(std.f32.max(1.0 - std.f32.pow(1.0 - ui.clamp01(endx / 0.035), 2.0), 0.0))
+        let half = std.f32.min(p.half, q.w * 0.93) * (0.82 + 0.18 * round)
+        let full = p.thick * (0.30 + 0.70 * round) + p.rise * std.f32.pow(u, 6.0)
+        let ring: Vec<bloodshot.V3> = []
+        for j in 0..m {
+            let s = j.to_f32() / (m - 1).to_f32() * 2.0 - 1.0
+            let edge = std.f32.pow(std.f32.max(1.0 - std.f32.pow(std.f32.abs(s), 5.0), 0.0), 0.5)
+            let inner = ease((0.86 - std.f32.abs(s)) / 0.10) * ease(endx / 0.03 - 0.6)
+            let rib = std.f32.abs(std.f32.sin(u * p.ribs * std.f32.PI))
+            let stitch = -0.009 * inner * std.f32.exp(-7.0 * rib) + 0.0035 * inner * rib
+            let piping = -0.0035 * std.f32.exp(-std.f32.pow((std.f32.abs(s) - 0.90) / 0.025, 2.0))
+            ring.push(v(x, top_at(c, x, s * half) - 0.0015 + (full + stitch + piping) * edge, s * half))
+        }
+        for j in 0..m {
+            let s = 1.0 - j.to_f32() / (m - 1).to_f32() * 2.0
+            ring.push(v(x, top_at(c, x, s * half) - 0.0025, s * half * 0.999))
+        }
+        rings.push(move ring)
+    }
+    bloodshot.mesh_loft(rings.view_of(), bloodshot.LoftSpec { cap: true })
+}
+/// A painted line on the skin between two heights, -1 bottom to 1 top.
+priv fn stripe_on(c: [Cut], tuck: f32, from: f32, to: f32, y0: f32, y1: f32, width: f32, side: f32) -> bloodshot.Mesh3D {
+    let rings: Vec<Vec<bloodshot.V3>> = []
+    for i in 0..161 {
+        let u = i.to_f32() / 160.0
+        let q = cut_at(c, mixf(from, to, u))
+        let hy = 0.5 * (q.top - q.low)
+        let mid = mixf(y0, y1, ease(u))
+        let half = 0.5 * width / hy * std.f32.pow(std.f32.sin(std.f32.PI * (0.02 + 0.96 * u)), 0.35)
+        let ring: Vec<bloodshot.V3> = []
+        for j in 0..7 {
+            let y = std.num.clamp<f32>(mid + half * (j.to_f32() / 3.0 - 1.0), -0.97, 0.97)
+            let wide = std.f32.pow(std.f32.max(1.0 - std.f32.pow(std.f32.abs(y), q.sq), 0.0), 1.0 / q.sq)
+            let lift = if j == 0 || j == 6 { -0.0006 } else { 0.0005 }
+            ring.push(v(q.x, 0.5 * (q.top + q.low) + hy * y, side * (q.w * wide * (1.0 - tuck * ui.clamp01(-y)) + lift)))
+        }
+        rings.push(move ring)
+    }
+    let m = bloodshot.mesh_loft(rings.view_of(), bloodshot.LoftSpec { closed_u: false })
+    if side < 0.0 { bloodshot.mesh_flip_winding(mut m); bloodshot.mesh_recompute_normals(mut m) }
+    m
+}
+
+/// A cast metal part: simple solids melted together into one body.
+@derive(Copy)
+priv enum Solid {
+    Box { c: bloodshot.V3, half: bloodshot.V3, r: f32 }
+    Rod { a: bloodshot.V3, b: bloodshot.V3, r: f32 }
+    Pill { a: bloodshot.V3, b: bloodshot.V3, r: f32 }
+    Fins { c: bloodshot.V3, half: bloodshot.V3, core: bloodshot.V3, pitch: f32, thick: f32 }
+}
+@derive(Copy)
+priv struct Melt { s: Solid, k: f32, cut: bool }
+priv fn add(s: Solid, k: f32) -> Melt { Melt { s, k, cut: false } }
+priv fn carve(s: Solid, k: f32) -> Melt { Melt { s, k, cut: true } }
+priv struct Casting { m: Vec<Melt> }
+impl bloodshot.SdfField for Casting { fn dist(c: Casting, p: bloodshot.V3) -> f32 { cast_at(c, p) } }
+priv fn cast_at(c: Casting, p: bloodshot.V3) -> f32 {
+    let d: f32 = 1.0e3
+    for q in c.m {
+        let e = match q.s {
+            .Box { c: o, half, r } => bloodshot.sdf_round_box(p.sub(o), half, r)
+            .Rod { a, b, r } => bloodshot.sdf_cylinder(p, a, b, r)
+            .Pill { a, b, r } => bloodshot.sdf_capsule(p, a, b, r)
+            .Fins { c: o, half, core, pitch, thick } => {
+                let l = p.sub(o)
+                let y = l.y / pitch
+                let slot = (std.f32.abs(y - std.f32.floor(y + 0.5)) * pitch - thick * 0.5) * 0.9
+                let outer = bloodshot.sdf_round_box(l, half, 0.010)
+                std.f32.min(bloodshot.sdf_smax_quad(outer, slot, 0.0015), bloodshot.sdf_round_box(l, core, 0.008))
+            }
+        }
+        d = if q.cut { bloodshot.sdf_smax_quad(d, -e, q.k) } else { bloodshot.sdf_smin_quad(d, e, q.k) }
+    }
+    d
+}
+priv fn cast(move m: Vec<Melt>, lo: bloodshot.V3, hi: bloodshot.V3, cell: f32) -> bloodshot.Mesh3D fails { bloodshot.Error } {
+    let c = Casting { m: move m }
+    let made = bloodshot.sdf_mesh_field(c, bloodshot.SdfGrid { min: lo, max: hi, nx: ((hi.x - lo.x) / cell).to_u32(), ny: ((hi.y - lo.y) / cell).to_u32(), nz: ((hi.z - lo.z) / cell).to_u32(), lipschitz: 1.3 })?
+    let mesh = move made.mesh
+    bloodshot.sdf_recompute_normals(mut mesh, c, cell * 0.4)
+    mesh
+}
+/// A strip bent around a wheel, such as a mudguard.
+priv fn guard(o: bloodshot.V3, r: f32, half: f32, a0: f32, a1: f32) -> bloodshot.Mesh3D {
+    let rings: Vec<Vec<bloodshot.V3>> = []
+    for i in 0..97 {
+        let u = i.to_f32() / 96.0
+        let a = mixf(a0, a1, u)
+        let fade = std.f32.sqrt(std.f32.max(1.0 - std.f32.pow(1.0 - ui.clamp01(std.f32.min(u, 1.0 - u) / 0.06), 2.0), 0.0))
+        let w = half * (0.35 + 0.65 * fade)
+        let ring: Vec<bloodshot.V3> = []
+        for k in 0..2 {
+            for j in 0..19 {
+                let s = if k == 0 { j.to_f32() / 9.0 - 1.0 } else { 1.0 - j.to_f32() / 9.0 }
+                let rr = r - 0.020 * s * s * std.f32.abs(s) - (if k == 0 { 0.0 } else { 0.0022 })
+                ring.push(o.add(v(rr * std.f32.cos(a), rr * std.f32.sin(a), -w * s)))
+            }
+        }
+        rings.push(move ring)
+    }
+    bloodshot.mesh_loft(rings.view_of(), bloodshot.LoftSpec { cap: true })
+}
+
+/// Lays a picture over a pad in metres, from above and down both sides, so that it travels with the pad.
+priv fn skin_uv(move m: bloodshot.Mesh3D) -> bloodshot.Mesh3D {
+    let top = -100.0f32
+    let wide = 0.001f32
+    for p in m.positions { top = std.f32.max(top, p.y); wide = std.f32.max(wide, std.f32.abs(p.z)) }
+    for i in 0..m.uvs.len() {
+        let p = m.positions[i]
+        let s = p.z / wide
+        let t = m.uvs[i]
+        t.u = p.x
+        t.v = p.z + s * s * s * (top - p.y)
+        m.uvs[i] = t
+    }
+    move m
+}
+// Waveflow material library for Blood. Paste this before the scene's main code (every name starts with mat_).
+//
+//   let look = mat_load(mut g, "/path/materiales/metal/lamina_antideslizante", "real", bloodshot.v3(1.0, 0.3, 0.0))?
+//
+// The folder holds color.jpg normal.jpg rough.jpg metal.jpg alpha.jpg gray.jpg height.png and numeros.txt. Missing maps are skipped.
+// Styles: real, mojado, arcilla, marca (uses the color), oro, cristal, ilustrado.
+// Load each folder once per film, in the function that builds the scene: it needs { std.sys.Fs }.
+// Tile with the mesh UVs and uv_scale on things that move. For ground and walls set triplanar_scale = 1 / size_m.
+
+priv fn mat_num(text: str, name: str, initial: f32) -> f32 {
+    for line in text.split("\n") {
+        let w = line.split(" ")
+        if w.len() >= 2 && w[0] == name { return (std.num.parse_f64(w[1]) ?? initial.to_f64()).to_f32() }
+    }
+    initial
+}
+priv fn mat_rgb(text: str, name: str, c: f32) -> bloodshot.V3 {
+    bloodshot.v3(mat_num(text, "${name}_r", c), mat_num(text, "${name}_g", c), mat_num(text, "${name}_b", c))
+}
+priv fn mat_map(mut g: bloodshot.Geometry3D, path: str) -> bloodshot.Map3D needs { std.sys.Fs } fails { bloodshot.Error } {
+    let bytes: Vec<u8> = std.sys.Fs.read(path) catch { _ => [] }
+    if bytes.len() < 16 { return bloodshot.Map3D {} }
+    g.encoded_image(bytes)?
+}
+priv fn mat_load(mut g: bloodshot.Geometry3D, folder: str, style: str, color: bloodshot.V3) -> bloodshot.Material3D needs { std.sys.Fs } fails { bloodshot.Error } {
+    let t = std.sys.Fs.read_text("$folder/numeros.txt") catch { _ => "" }
+    let normal = mat_map(mut g, "$folder/normal.jpg")?
+    let alpha = mat_map(mut g, "$folder/alpha.jpg")?
+    let n = mat_num(t, "normal", 1.0)
+    let base = bloodshot.Material3D { normal_map: normal, normal_strength: n, specular_aa: 1.0, alpha_map: alpha }
+    if style == "arcilla" { return bloodshot.Material3D { albedo: bloodshot.v3(0.80, 0.78, 0.75), roughness: 0.9, ..base.clone() } }
+    if style == "oro" { return bloodshot.Material3D { albedo: bloodshot.v3(1.0, 0.68, 0.27), metallic: 1.0, roughness: 0.2, ..base.clone() } }
+    if style == "cristal" { return bloodshot.Material3D { albedo: bloodshot.v3(1.0, 1.0, 1.0), roughness: 0.0, ior: 1.5, transparent_shadows: true, ..base.clone() } }
+    let gray = style == "marca"
+    let map = mat_map(mut g, if gray { "$folder/gray.jpg" } else { "$folder/color.jpg" })?
+    let tint = mat_rgb(t, "tint", 1.0)
+    let real = bloodshot.Material3D {
+        albedo: if gray { color } else { tint }, albedo_map: map
+        roughness: mat_num(t, "rough", 1.0), roughness_map: mat_map(mut g, "$folder/rough.jpg")?
+        metallic: mat_num(t, "metal", 0.0), metallic_map: mat_map(mut g, "$folder/metal.jpg")?
+        clearcoat: mat_num(t, "coat", 0.0), coat_roughness: mat_num(t, "coat_rough", 0.08), fuzz_weight: mat_num(t, "fuzz", 0.0)
+        subsurface: mat_num(t, "sss", 0.0), anisotropy: mat_num(t, "aniso", 0.0), film_thickness_nm: mat_num(t, "film", 0.0)
+        ior: mat_num(t, "ior", 0.0), transmission_roughness: mat_num(t, "trough", 0.0), sigma_a: mat_rgb(t, "absorb", 0.0)
+        ..base.clone()
+    }
+    if style == "mojado" {
+        return bloodshot.Material3D { albedo: real.albedo.mul(0.55), roughness: real.roughness * 0.5, clearcoat: 1.0, coat_roughness: 0.03, coat_ior: 1.333, fuzz_weight: 0.0, ..real.clone() }
+    }
+    if style == "ilustrado" { return bloodshot.Material3D { print_color: tint, print_mix: 0.72, clearcoat: 0.0, fuzz_weight: 0.0, metallic: 0.0, ..real.clone() } }
+    real
+}
+@derive(Copy)
+priv enum Look { Glass, Liquid, Air, Gold, Lacquer, Tube }
+priv struct Maps { gold: bloodshot.Material3D, lacquer: bloodshot.Material3D, rock: bloodshot.Material3D, ripple: bloodshot.Map3D }
+priv fn look(k: Look, m: Maps) -> bloodshot.Material3D {
+    match k {
+        .Glass => bloodshot.Material3D { albedo: v(1.0, 1.0, 1.0), roughness: 0.0, ior: 1.52, dielectric_priority: 1u8, transparent_shadows: true, sigma_a: v(0.020, 0.006, 0.012) }
+        .Liquid => bloodshot.Material3D { albedo: v(1.0, 1.0, 1.0), roughness: 0.0, ior: 1.36, dielectric_priority: 2u8, transparent_shadows: true, sigma_a: v(0.10, 0.85, 3.0) }
+        .Air => bloodshot.Material3D { albedo: v(1.0, 1.0, 1.0), roughness: 0.0, ior: 1.0, dielectric_priority: 3u8, transparent_shadows: true }
+        .Gold => m.gold.clone()
+        .Lacquer => m.lacquer.clone()
+        .Tube => bloodshot.Material3D { albedo: v(0.80, 0.79, 0.76), roughness: 0.25 }
+    }
+}
+// @parts
+priv const GLASS: u32 = 1u32
+priv const LIQUID: u32 = 2u32
+priv const COLLAR: u32 = 3u32
+priv const PUMP: u32 = 4u32
+priv const DIP_TUBE: u32 = 5u32
+priv const CAP: u32 = 6u32
+priv const LETTERS: u32 = 7u32
+priv const UP: bloodshot.V3 = bloodshot.V3 { x: 0.0, y: 1.0, z: 0.0 }
+
+priv fn build(mut g: bloodshot.Geometry3D, label: str) -> Kit fails { bloodshot.Error } {
+    let k = Kit { items: [], now: GLASS }
+    put_at(mut k, mut g, bloodshot.Mesh3D.slab_segs(v(0.052, 0.078, 0.030), 0.0050, 10), spot(v(0.0, 0.039, 0.0)), .Glass)
+    k.now = LIQUID
+    put_at(mut k, mut g, bloodshot.Mesh3D.slab_segs(v(0.0430, 0.0570, 0.0210), 0.0036, 10), spot(v(0.0, 0.0405, 0.0)), .Liquid)
+    k.now = 0u32
+    put_at(mut k, mut g, bloodshot.Mesh3D.slab_segs(v(0.0430, 0.0112, 0.0210), 0.0036, 10), spot(v(0.0, 0.0678, 0.0)), .Air)
+    k.now = COLLAR
+    put(mut k, mut g, turned([pf(0.0045, 0.0), pf(0.0084, 0.0), pf(0.0088, 0.0004), pf(0.0088, 0.0064), pf(0.0084, 0.0070), pf(0.0045, 0.0070), pf(0.0045, 0.0)][..], v(0.0, 0.0779, 0.0), UP, 96), .Gold)
+    k.now = PUMP
+    put(mut k, mut g, turned([pf(0.0, 0.0), pf(0.0046, 0.0), pf(0.0046, 0.0095), pf(0.0062, 0.0097), pf(0.0064, 0.0101), pf(0.0064, 0.0212), pf(0.0058, 0.0220), pf(0.0, 0.0220)][..], v(0.0, 0.0765, 0.0), UP, 96), .Gold)
+    put(mut k, mut g, rod(v(0.0, 0.0935, 0.0060), v(0.0, 0.0935, 0.0067), 0.0011, 0.0001), .Tube)
+    k.now = DIP_TUBE
+    put(mut k, mut g, tube([v(0.0, 0.0770, 0.0), v(0.0, 0.050, 0.0), v(0.0012, 0.030, 0.0), v(0.0030, 0.0140, 0.0)][..], 0.0011, 40), .Tube)
+    k.now = CAP
+    put(mut k, mut g, turned([pf(0.0100, 0.0), pf(0.0126, 0.0), pf(0.0130, 0.0004), pf(0.0130, 0.0272), pf(0.0122, 0.0280), pf(0.0, 0.0280)][..], v(0.0, 0.0780, 0.0), UP, 128), .Lacquer)
+    put(mut k, mut g, turned([pf(0.0, 0.0240), pf(0.0100, 0.0240), pf(0.0100, 0.0)][..], v(0.0, 0.0780, 0.0), UP, 128), .Lacquer)
+    k.now = LETTERS
+    let doc = bloodshot.parse_svg(label)?
+    let words = doc.to_mesh(bloodshot.SvgMeshOptions { tolerance: 0.004, scale: 0.001, extrude: .Some(bloodshot.ExtrudeOptions { depth: 0.00045, bevel: 0.00006, bevel_segments: 2u32 }) })?
+    put_at(mut k, mut g, move words, spot(v(0.0, 0.039, 0.0151)), .Lacquer)
+    move k
+}
+
+priv fn smp(f: bloodshot.Field2D, u: f32, w: f32) -> f32 { f.sample(u, w, .Repeat, .Bilinear) }
+/// A rock with a flat top at height 0, where the bottle stands.
+priv fn rock(f: bloodshot.Field2D) -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D.icosphere(1.0, 7u32)
+    for i in 0..m.positions.len() {
+        let p = m.positions[i]
+        let n = smp(f, p.x * 0.16 + 0.31, p.z * 0.16 + p.y * 0.07 + 0.77) - 0.5
+        let r = 1.0 + 0.42 * n
+        // A river stone: broad, rounded, worn flat where the bottle stands.
+        let y = if p.y > 0.0 { std.f32.pow(p.y, 0.42) } else { p.y }
+        let q = v(p.x * 2.35 * r, y * 0.95 * r, p.z * 1.75 * r)
+        let d = ui.clamp01((std.f32.sqrt(q.x * q.x + q.z * q.z * 1.6) - 0.72) / 0.55)
+        m.positions[i] = v(q.x, if q.y > 0.0 { mixf(0.90, std.f32.min(q.y, 0.90 + 0.03 * n), d) - 0.90 } else { q.y - 0.90 }, q.z)
+    }
+    bloodshot.mesh_recompute_normals(mut m)
+    move m
+}
+
+/// The lake near the camera: waves as shape, not as a picture. They repeat every 12 units, so the sheet can slide.
+priv fn lake() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    let nx: u64 = 440
+    let nz: u64 = 400
+    for j in 0..nz + 1 {
+        for i in 0..nx + 1 {
+            let x = -33.0 + 66.0 * i.to_f32() / nx.to_f32()
+            let z = 9.0 - 60.0 * j.to_f32() / nz.to_f32()
+            let y = 0.0f32
+            for k in 0u32..14u32 {
+                let a = std.f32.floor(2.0 + 9.0 * rnd(k, 31u32)) * (if k % 3u32 == 0u32 { -1.0 } else { 1.0 })
+                let b = std.f32.floor(3.0 + 13.0 * rnd(k, 32u32))
+                let q = std.f32.TAU / 12.0
+                y = y + 0.055 / std.f32.sqrt(a * a + b * b) * std.f32.sin(q * (a * x + b * z) + 6.28 * rnd(k, 33u32))
+            }
+            m.positions.push(v(x, y, z))
+            m.normals.push(v(0.0, 1.0, 0.0))
+            m.uvs.push(bloodshot.UV3D { u: x, v: z })
+            if i < nx && j < nz {
+                let o = (j * (nx + 1) + i).to_u32()
+                let w = (nx + 1).to_u32()
+                for e in [o, o + 1u32, o + w, o + 1u32, o + w + 1u32, o + w] { m.indices.push(e) }
+            }
+        }
+    }
+    bloodshot.mesh_recompute_normals(mut m)
+    move m
+}
+/// A right hand that holds the bottle: four fingers behind it, the thumb on the front edge. Only the pose; the skin comes from the finish.
+priv fn hand() -> bloodshot.Mesh3D fails { bloodshot.Error } {
+    let m: Vec<Melt> = []
+    let wrist = v(0.088, -0.078, -0.022)
+    let ys = [0.066f32, 0.047f32, 0.028f32, 0.011f32]
+    let rs = [0.0084f32, 0.0087f32, 0.0082f32, 0.0072f32]
+    let ls = [0.96f32, 1.04f32, 0.98f32, 0.80f32]
+    for i in 0..4 {
+        let y = ys[i]
+        let r = rs[i]
+        let l = ls[i]
+        let k0 = v(0.052, y * 0.92 - 0.004, -0.030)
+        let k1 = v(0.052 - 0.036 * l, y, -0.0150 - r * 1.55)
+        let k2 = v(0.052 - 0.064 * l, y - 0.002, -0.0150 - r * 1.05)
+        let k3 = v(0.052 - 0.084 * l, y - 0.005, -0.0150 + r * 0.30)
+        m.push(add(.Pill { a: wrist.add(v(-0.004, 0.012, (i.to_f32() - 1.5) * -0.004)), b: k0, r: 0.0125 }, 0.012))
+        m.push(add(.Pill { a: k0, b: k1, r: r * 1.10 }, 0.006))
+        m.push(add(.Pill { a: k1, b: k2, r }, 0.003))
+        m.push(add(.Pill { a: k2, b: k3, r: r * 0.92 }, 0.003))
+    }
+    m.push(add(.Pill { a: wrist, b: v(0.066, -0.016, -0.010), r: 0.0170 }, 0.014))
+    m.push(add(.Pill { a: v(0.066, -0.016, -0.010), b: v(0.047, 0.003, 0.014), r: 0.0125 }, 0.010))
+    m.push(add(.Pill { a: v(0.047, 0.003, 0.014), b: v(0.033, 0.016, 0.0245), r: 0.0102 }, 0.006))
+    m.push(add(.Pill { a: v(0.033, 0.016, 0.0245), b: v(0.0225, 0.030, 0.0243), r: 0.0092 }, 0.004))
+    m.push(add(.Pill { a: wrist, b: v(0.140, -0.190, -0.030), r: 0.0265 }, 0.020))
+    cast(move m, v(-0.05, -0.20, -0.07), v(0.18, 0.09, 0.05), 0.0012)?
+}
+priv fn rnd(i: u32, k: u32) -> f32 {
+    let a = std.f32.sin(i.to_f32() * 12.9898 + k.to_f32() * 78.233) * 43758.547
+    a - std.f32.floor(a)
+}
+@derive(Copy)
+priv struct Drop { at: bloodshot.V3, size: f32 }
+/// Dew: drops that sit on the stone, where the bottle is not.
+priv fn dew(m: bloodshot.Mesh3D, n: u32) -> Vec<Drop> {
+    let out: Vec<Drop> = []
+    for i in 0u32..n {
+        let k = (rnd(i, 1u32) * (m.positions.len() - 1).to_f32()).to_u64()
+        let p = m.positions[k]
+        if p.y < -0.5 || m.normals[k].y < 0.25 || (std.f32.abs(p.x) < 0.60 && std.f32.abs(p.z) < 0.38) { continue }
+        let size = 0.010 + 0.040 * std.f32.pow(rnd(i, 2u32), 5.0)
+        out.push(Drop { at: p.add(m.normals[k].mul(size * 0.02)), size })
+    }
+    // Fewer and smaller ones cling to the front of the glass and to the cap.
+    for i in 0u32..n / 3u32 {
+        let size = 0.005 + 0.013 * std.f32.pow(rnd(i, 21u32), 4.0)
+        let y = rnd(i, 23u32)
+        let a = (rnd(i, 22u32) - 0.5) * 2.6
+        let glass = i % 4u32 != 0u32
+        out.push(Drop { at: if glass { v((rnd(i, 22u32) - 0.5) * 0.92, 0.08 + 1.40 * y, 0.3005) } else { v(0.2605 * std.f32.sin(a), 1.60 + 0.48 * y, 0.2605 * std.f32.cos(a)) }, size })
+    }
+    move out
+}
+
+pub struct World { priv sky: bloodshot.Map3D, priv sun: bloodshot.Map3D, priv ball: bloodshot.MeshId, priv drops: Vec<Drop>, priv items: Vec<Item>, priv maps: Maps, priv rock: bloodshot.MeshId, priv water: bloodshot.MeshId, priv disc: bloodshot.MeshId, priv card: bloodshot.MeshId, priv ids: bool, priv bare: bool, priv hold: bool, priv hand: bloodshot.MeshId }
+
+impl bloodshot.Painter for World {
+    fn draw(r: World, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v0: ui.View<bloodshot.PreviewMsg>) {
+        v0.stack("scene", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v =>
+            let t = bloodshot.secs(sample.t_ns)
+            let near = part(t, 4.0, 40.0) * (1.0 - part(t, 50.0, 84.0))
+            let open = part(t, 60.0, 92.0) * (1.0 - part(t, 112.0, 140.0))
+            let eye = mixv(v(0.9, 1.35, 11.5), v(-1.5, 1.25, 6.2), near)
+            let aim = mixv(v(0.0, 1.12, 0.0), v(0.0, 0.92, 0.0), near)
+            if r.hold { eye = v(-1.1, 1.05, 8.2); aim = v(0.28, 0.55, 0.0) }
+            stage.scene3d.begin(bloodshot.Camera3D.photograph(eye, aim, if r.hold { 7.9 } else { mixf(11.0, 6.0, near) }, 0.48, 1.00, 5.6), bloodshot.Trace3D { spp: 32u32, bounces: 16u32, exposure: 1.55
+                hdri: bloodshot.Environment3D { image: r.sky, linear_filter: true, strength: 1.0, rotation: 0.0 }
+                fog: bloodshot.Fog { density: 0.055, height_falloff: 1.3, base_y: -0.62, start_m: 5.0, color: v(0.55, 0.33, 0.22), sky_blend: 1.0, max_opacity: 0.80, variation: 0.8, frequency: 0.30 } })
+            let big = bloodshot.Transform3D {}.scaled(20.0, 20.0, 20.0)
+            for it in r.items {
+                if r.bare && it.part == LETTERS { continue }
+                let at = it.at
+                if it.part == CAP { at = bloodshot.Transform3D.at(v(0.0, 0.040 * open, 0.0)).compose(at) }
+                if r.ids { stage.scene3d.instance(it.mesh, big.compose(at), bloodshot.Material3D { albedo: v(it.part.to_f32() / 255.0, 0.0, 0.0) }); continue }
+                stage.scene3d.instance(it.mesh, big.compose(at), bloodshot.Material3D { matte_group: 1u8, ..look(it.look, r.maps) })
+            }
+            if r.ids { return }
+            if r.hold { stage.scene3d.instance(r.hand, big, bloodshot.Material3D { albedo: v(0.50, 0.29, 0.20), roughness: 0.48, base_ior: 1.4 }) }
+            if !r.hold { stage.scene3d.instance(r.rock, bloodshot.Transform3D {}, bloodshot.Material3D { triplanar_scale: 0.20, clearcoat: 1.0, coat_roughness: 0.05, ..r.maps.rock.clone() }) }
+            let sea = bloodshot.Material3D { albedo: v(0.006, 0.010, 0.012), roughness: 0.02, base_ior: 1.333, normal_map: r.maps.ripple, triplanar_scale: 0.45, normal_strength: 0.5 }
+            let drift = 12.0 * (t / 7.0 - std.f32.floor(t / 7.0))
+            stage.scene3d.instance(r.water, bloodshot.Transform3D.at(v(drift - 6.0, if r.hold { -4.2 } else { -0.62 }, 0.0)), sea.clone())
+            stage.scene3d.instance(r.disc, bloodshot.Transform3D.at(v(0.0, if r.hold { -4.26 } else { -0.68 }, 0.0)).scaled(400.0, 1.0, 400.0), sea)
+            // The low sun, larger than in life: the light that shines through the perfume.
+            stage.scene3d.instance(r.disc, bloodshot.Transform3D.at(v(-1.9, 2.4, -24.0)).rotated_about(v(1.0, 0.0, 0.0), 1.5707963).scaled(3.3, 1.0, 3.3), bloodshot.Material3D { albedo: v(0.0, 0.0, 0.0), emission: v(5.2, 1.75, 0.50) })
+            for d in r.drops { if !r.hold { stage.scene3d.instance(r.ball, bloodshot.Transform3D.at(d.at).scaled(d.size, d.size * 0.62, d.size), bloodshot.Material3D { albedo: v(1.0, 1.0, 1.0), roughness: 0.0, ior: 1.333, transparent_shadows: true }) } }
+            // Specks that drift in the light, mostly out of focus.
+            for i in 0u32..26u32 {
+                let w = v((rnd(i, 5u32) - 0.5) * 9.0, rnd(i, 6u32) * 4.2 - 0.3 + 0.08 * std.f32.sin(t * 0.89 + 6.28 * rnd(i, 8u32)), 5.0 - 5.5 * rnd(i, 7u32))
+                let z = 0.003 + 0.005 * rnd(i, 9u32)
+                stage.scene3d.instance(r.ball, bloodshot.Transform3D.at(w).scaled(z, z, z), bloodshot.Material3D { albedo: v(0.0, 0.0, 0.0), emission: v(5.0, 2.4, 0.9) })
+            }
+            stage.scene3d.silk(r.card, v(-5.2, 3.6, 3.0), v(0.9, 0.0, 1.1), v(0.0, 2.6, -0.3), v(24.0, 20.0, 18.0))
+            stage.scene3d.silk(r.card, v(5.0, 2.4, -1.0), v(0.35, 0.0, -0.9), v(0.0, 2.8, 0.0), v(20.0, 12.0, 8.0))
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { log_contrast: 1.10, bloom_threshold: 1.4, bloom_intensity: 0.08, bloom_radius_px: 24.0, vignette: 0.08 })
+        }
+    }
+}
+
+priv fn film(ids: bool, bare: bool, hold: bool) -> bloodshot.Scene<World> needs { std.sys.Fs, std.sys.Env } fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let dir = std.sys.Env.var("FILM_MATERIALS") ?? "materiales"
+    let label = std.sys.Fs.read_text("$dir/label.svg") catch { _ => fail bloodshot.err(bloodshot.ErrorKind.InvalidInput, "label.svg not found in $dir") }
+    let kit = build(mut g, label)?
+    let gold = bloodshot.PhysicalSkyOptions.golden_hour()
+    let sky = bloodshot.bake_physical_sky(2048u32, 1024u32, bloodshot.PhysicalSkyOptions { sun_elevation_deg: 4.0, sun_azimuth_deg: -90.0, sun_disc: false, exposure: 1.1, clouds: bloodshot.CloudLayerOptions { coverage: 0.52, cirrus: 0.6, seed: 5u32 }, ..gold }).upload_env_hdr(mut g)?
+    let broad = bloodshot.fbm_tile(1024u32, 1024u32, 5u32, 6u32, 4u32)
+    let stone = rock(broad)
+    let drops = dew(stone, 900u32)
+    let world = World {
+        sky, sun: bloodshot.Map3D {}, ball: g.add(bloodshot.Mesh3D.icosphere(1.0, 3u32)), drops: move drops
+        items: move kit.items
+        maps: Maps {
+            gold: mat_load(mut g, "$dir/oro_pulido", "real", v(1.0, 1.0, 1.0))?, lacquer: mat_load(mut g, "$dir/laca_piano", "real", v(1.0, 1.0, 1.0))?, rock: mat_load(mut g, "$dir/marmol_negro_oro", "real", v(1.0, 1.0, 1.0))?
+            ripple: broad.scale(0.4).to_normal(9.0, .Repeat).upload_normal16(mut g)?
+        }
+        rock: g.add(move stone), water: g.add(lake()), disc: g.add(bloodshot.Mesh3D.disc(1.0, 128)), card: g.add(bloodshot.Mesh3D.panel()), ids, bare, hold, hand: g.add(hand()?)
+    }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Start")
+    seq.seek(bloodshot.ms(7042))
+    let hd = bloodshot.CanvasSpec.hd1080p60()
+    bloodshot.Scene<World> { title: "Perfume", duration_ns: bloodshot.ms(7042), rig: move world, geometry: move g, spec: bloodshot.CanvasSpec { fps: bloodshot.Fps(24u32), ..hd }, tl: seq.compile_timeline()?, audio: [] }
+}
+priv fn controls(mut p: bloodshot.FilmParams) -> Result<u32, bloodshot.Error> {
+    try {
+        let ids = p.integer(bloodshot.IntParam { name: "ids", initial: 0, min: 0, max: 1, help: "1 paints each part with its number, for the check" })?.to_u32()
+        let hold = p.integer(bloodshot.IntParam { name: "hold", initial: 0, min: 0, max: 1, help: "1 a hand holds the bottle" })?.to_u32()
+        .Ok(ids + 4u32 * hold + 2u32 * p.integer(bloodshot.IntParam { name: "bare", initial: 0, min: 0, max: 1, help: "1 leaves the letters out, to put them back exactly after a finish" })?.to_u32())
+    } catch { e => .Err(e) }
+}
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        try {
+            let params = bloodshot.FilmParams.parse(std.os.args()) catch { u => return cli.report(u) }
+            params.apply_cli_overrides()?
+            let k = controls(mut params)?
+            let .Some(opts) = params.finish()? else { return 0u8 }
+            let scene = film(k % 2u32 == 1u32, (k / 2u32) % 2u32 == 1u32, k >= 4u32)?
+            bloodshot.run_scene_cli(scene, move opts)
+        } catch { e => { std.sys.Stdio.eprintln("$e"); 1u8 } }
+    }
+}
