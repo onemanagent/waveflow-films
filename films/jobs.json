@@ -1,0 +1,26 @@
+[
+ {
+  "film": "octo",
+  "size": "1440x1440",
+  "spp": 24,
+  "frames": 120,
+  "chunk": 15,
+  "set": "cell=85"
+ },
+ {
+  "film": "knot",
+  "size": "1920x1080",
+  "spp": 24,
+  "frames": 168,
+  "chunk": 28,
+  "set": "cell=90"
+ },
+ {
+  "film": "moto",
+  "size": "1920x1080",
+  "spp": 32,
+  "frames": 168,
+  "chunk": 28,
+  "set": ""
+ }
+]

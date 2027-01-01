@@ -1,0 +1,387 @@
+/// Waveflow test: an original octopus, sculpted as one distance field, painted by rule and turned in a studio.
+/// The creature stands still and the camera and lights travel round it, so its surface detail never slides.
+namespace bloodshot.octo
+
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+priv fn unit3(c: bloodshot.V3) -> bloodshot.V3 { v(ui.clamp01(c.x), ui.clamp01(c.y), ui.clamp01(c.z)) }
+priv fn mixv(a: bloodshot.V3, b: bloodshot.V3, t: f32) -> bloodshot.V3 { a.add(b.sub(a).mul(t)) }
+priv fn step3(a: f32, b: f32, x: f32) -> f32 { let t = ui.clamp01((x - a) / (b - a)); t * t * (3.0 - 2.0 * t) }
+priv fn turn(p: bloodshot.V3, axis: bloodshot.V3, a: f32) -> bloodshot.V3 {
+    let c = std.f32.cos(a)
+    let s = std.f32.sin(a)
+    p.mul(c).add(axis.cross(p).mul(s)).add(axis.mul(axis.dot(p) * (1.0 - c)))
+}
+priv fn fbm(p: bloodshot.V3, f0: f32, n: u32) -> f32 {
+    let noise = bloodshot.Noise { seed: 19u32 }
+    let sum: f32 = 0.0
+    let f = f0
+    let a: f32 = 0.5
+    for _i in 0..n {
+        sum += a * noise.perlin3(p.x * f, p.y * f, p.z * f).value
+        f *= 2.03
+        a *= 0.5
+    }
+    sum
+}
+
+// Body ------------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Knot { p: bloodshot.V3, under: bloodshot.V3, side: bloodshot.V3, r: f32 }
+@derive(Copy)
+priv struct Hull { c: bloodshot.V3, r: f32 }
+priv const KNOTS: u64 = 120
+priv const GROUP: u64 = 6
+
+/// One arm walks away from the head. bend turns it up or down, sway turns it sideways, roll shows the underside.
+@derive(Copy)
+priv struct Plan { a: f32, pitch: f32, len: f32, b0: f32, b1: f32, b2: f32, sway: f32, sway2: f32, roll: f32, r0: f32 }
+
+priv fn walk(p: Plan) -> Vec<Knot> {
+    let out: Vec<Knot> = []
+    let away = v(std.f32.sin(p.a), 0.0, std.f32.cos(p.a))
+    let side = v(away.z, 0.0, -away.x)
+    let t = turn(away, side, -p.pitch).unit()
+    let n = side.cross(t).unit()
+    if n.y > 0.0 { n = n.mul(-1.0) }
+    let b = side
+    let at = v(0.0, 0.44, 0.06).add(away.mul(0.20))
+    let ds = p.len / (KNOTS - 1).to_f32()
+    for i in 0..KNOTS {
+        let u = i.to_f32() / (KNOTS - 1).to_f32()
+        out.push(Knot { p: at, under: n, side: b, r: 1.16 * p.r0 * (std.f32.pow(1.0 - u, 0.92) * 0.93 + 0.055) })
+        // Positive bend lifts the arm away from its underside. The tip curls like a fern.
+        let bend = p.b0 + p.b1 * std.f32.sin(u * 3.1416 * 1.4) + p.b2 * u * u * u * u
+        let sway = p.sway * std.f32.sin(u * 4.6 + p.a * 3.0) + p.sway2 * u
+        t = turn(t, b, -bend * ds)
+        n = turn(n, b, -bend * ds)
+        t = turn(t, n, sway * ds)
+        b = turn(b, n, sway * ds)
+        n = turn(n, t, p.roll * ds)
+        b = turn(b, t, p.roll * ds)
+        t = t.unit()
+        n = n.sub(t.mul(n.dot(t))).unit()
+        b = t.cross(n).unit().mul(if t.cross(n).dot(b) < 0.0 { -1.0 } else { 1.0 })
+        at = at.add(t.mul(ds))
+    }
+    out
+}
+priv fn plans() -> [Plan; 8] {
+    [
+        Plan { a: 0.30, pitch: -0.55, len: 2.55, b0: 0.55, b1: -0.3, b2: 9.5, sway: 0.5, sway2: 0.5, roll: 0.35, r0: 0.170 },
+        Plan { a: 1.10, pitch: -0.25, len: 2.85, b0: 0.95, b1: 0.5, b2: -11.0, sway: 0.6, sway2: -0.3, roll: -0.25, r0: 0.172 },
+        Plan { a: 1.85, pitch: -0.55, len: 2.60, b0: 0.45, b1: 0.3, b2: 8.0, sway: -0.5, sway2: 0.6, roll: 0.30, r0: 0.168 },
+        Plan { a: 2.62, pitch: -0.35, len: 2.70, b0: 0.70, b1: 0.6, b2: -9.0, sway: 0.6, sway2: 0.3, roll: 0.20, r0: 0.165 },
+        Plan { a: 3.48, pitch: -0.60, len: 2.45, b0: 0.50, b1: -0.2, b2: 9.0, sway: 0.5, sway2: -0.5, roll: -0.35, r0: 0.165 },
+        Plan { a: 4.30, pitch: -0.30, len: 2.75, b0: 0.55, b1: 0.3, b2: 8.5, sway: -0.6, sway2: 0.4, roll: 0.25, r0: 0.168 },
+        Plan { a: 5.05, pitch: -0.20, len: 2.95, b0: 1.05, b1: 0.6, b2: -12.0, sway: -0.5, sway2: 0.4, roll: 0.25, r0: 0.172 },
+        Plan { a: 5.85, pitch: -0.60, len: 2.60, b0: 0.40, b1: -0.4, b2: 10.5, sway: -0.6, sway2: -0.4, roll: -0.45, r0: 0.170 },
+    ]
+}
+
+pub struct Body { priv knots: Vec<Knot>, priv hulls: Vec<Hull>, priv fine: f32 }
+priv const EYE: f32 = 0.148
+
+priv fn eye_at(s: f32) -> bloodshot.V3 { v(s * 0.335, 0.86, 0.300) }
+priv fn ellipsoid(p: bloodshot.V3, c: bloodshot.V3, r: bloodshot.V3) -> f32 {
+    let q = p.sub(c)
+    let k0 = v(q.x / r.x, q.y / r.y, q.z / r.z).length()
+    let k1 = v(q.x / (r.x * r.x), q.y / (r.y * r.y), q.z / (r.z * r.z)).length()
+    if k1 < 0.0001 { return -0.2 }
+    k0 * (k0 - 1.0) / k1
+}
+priv fn arms_at(b: Body, p: bloodshot.V3) -> f32 {
+    let best: f32 = 9.0
+    for a in 0u64..8u64 {
+        let mine: f32 = 9.0
+        let g = a * (KNOTS / GROUP)
+        for h in 0..KNOTS / GROUP {
+            let hull = b.hulls[g + h]
+            let far = p.sub(hull.c).length() - hull.r
+            if far > mine || far > best + 0.16 { continue }
+            for i in h * GROUP..(h + 1) * GROUP {
+                if i + 1 >= KNOTS { continue }
+                let k = b.knots[a * KNOTS + i]
+                let n = b.knots[a * KNOTS + i + 1]
+                let ba = n.p.sub(k.p)
+                let pa = p.sub(k.p)
+                let t = ui.clamp01(pa.dot(ba) / std.f32.max(ba.dot(ba), 0.0000001))
+                let q = pa.sub(ba.mul(t))
+                let r = k.r + (n.r - k.r) * t
+                // The underside is flatter than the back.
+                let down = std.f32.max(q.dot(k.under), 0.0)
+                let d = std.f32.sqrt(q.dot(q) + 0.55 * down * down) - r
+                if d < mine { mine = d }
+            }
+        }
+        // Skin joins neighbours near the head and lets go further out.
+        let near = 1.0 - step3(0.25, 0.75, v(p.x, 0.0, p.z).length())
+        best = bloodshot.sdf_smin_quad(best, mine, 0.018 + 0.16 * near)
+    }
+    best
+}
+impl bloodshot.SdfField for Body {
+    fn dist(b: Body, p: bloodshot.V3) -> f32 { body_at(b, p) }
+}
+priv fn body_at(b: Body, p: bloodshot.V3) -> f32 {
+    let mantle = ellipsoid(p, v(0.0, 1.55, -0.20), v(0.56, 0.74, 0.53))
+    mantle = bloodshot.sdf_smin_quad(mantle, ellipsoid(p, v(0.0, 2.02, -0.33), v(0.34, 0.42, 0.33)), 0.30)
+    let head = ellipsoid(p, v(0.0, 0.76, 0.05), v(0.37, 0.36, 0.37))
+    let d = bloodshot.sdf_smin_quad(mantle, head, 0.13)
+    let eye: f32 = 9.0
+    for s in [-1.0f32, 1.0f32] {
+        let e = eye_at(s)
+        // A raised socket with a hooded brow and one horn above it.
+        d = bloodshot.sdf_smin_quad(d, p.sub(e.add(v(-s * 0.012, 0.0, 0.0))).length() - 0.182, 0.11)
+        d = bloodshot.sdf_smin_quad(d, bloodshot.sdf_capsule(p, e.add(v(s * 0.02, 0.15, 0.03)), e.add(v(s * 0.07, 0.27, -0.03)), 0.022), 0.13)
+        let q = p.sub(e.add(v(s * 0.105, -0.004, 0.155)))
+        eye = std.f32.min(eye, v(q.x, q.y * 1.35, q.z).length() - 0.142)
+    }
+    let arms = arms_at(b, p)
+    d = bloodshot.sdf_smin_quad(d, arms, 0.15)
+    // The opening for each eye.
+    d = bloodshot.sdf_smax_quad(d, -eye, 0.035)
+    if d > 0.06 || d < -0.06 { return d }
+    // Folds on the mantle, then warts, then fine grain that fades toward the tips.
+    let up = step3(0.75, 1.3, p.y) * (1.0 - step3(0.0, 0.25, std.f32.abs(arms) * 0.0))
+    let fold = 0.016 * fbm(v(p.x * 1.0, p.y * 0.45, p.z), 3.2, 3u32)
+    let n = bloodshot.Noise { seed: 7u32 }
+    let w = n.perlin3(p.x * 13.0, p.y * 13.0, p.z * 13.0).value
+    let wart = (0.034 * step3(0.22, 0.75, w) + 0.012 * step3(0.15, 0.6, n.perlin3(p.x * 29.0, p.y * 29.0, p.z * 29.0).value)) * (0.35 + 0.65 * up)
+    d - fold - wart - b.fine * 0.015 * fbm(p, 21.0, 3u32)
+}
+priv fn nearest(b: Body, p: bloodshot.V3) -> (Knot, f32, f32) {
+    let best: f32 = 9.0
+    let k = b.knots[0]
+    let u: f32 = 0.0
+    for a in 0u64..8u64 {
+        for h in 0..KNOTS / GROUP {
+            let hull = b.hulls[a * (KNOTS / GROUP) + h]
+            if p.sub(hull.c).length() - hull.r > best { continue }
+            for i in h * GROUP..(h + 1) * GROUP {
+                let c = b.knots[a * KNOTS + i]
+                let d = p.sub(c.p).length() - c.r
+                if d < best { best = d; k = c; u = i.to_f32() / KNOTS.to_f32() }
+            }
+        }
+    }
+    (k, best, u)
+}
+
+// Paint -----------------------------------------------------------------------------
+
+priv fn paint_body(b: Body, m: bloodshot.Mesh3D) -> Vec<bloodshot.Paint3D> {
+    let n = bloodshot.Noise { seed: 3u32 }
+    let rng = std.rand.seeded(41u64)
+    // Blue rings sit where there is room for them, never on the underside.
+    let rings: Vec<Hull> = []
+    for _i in 0..6000 {
+        if rings.len() >= 95 { break }
+        let j = (rng.unit() * (m.positions.len() - 1).to_f64()).to_u64()
+        let p = m.positions[j]
+        let (k, d, u) = nearest(b, p)
+        let on_arm = d < 0.05
+        if on_arm && (p.sub(k.p).unit().dot(k.under) > 0.0 || k.r < 0.05) { continue }
+        let near_eye = std.f32.min(p.sub(eye_at(1.0)).length(), p.sub(eye_at(-1.0)).length())
+        if near_eye < 0.27 { continue }
+        let r = if on_arm { k.r * (0.34 + 0.16 * rng.unit().to_f32()) } else { 0.045 + 0.05 * rng.unit().to_f32() }
+        let free = true
+        for q in rings { if q.c.sub(p).length() < (q.r + r) * 1.9 { free = false } }
+        let _ = u
+        if free { rings.push(Hull { c: p, r }) }
+    }
+    let rust = bloodshot.V3.srgb(205u8, 62u8, 18u8)
+    let dark = bloodshot.V3.srgb(92u8, 20u8, 12u8)
+    let gold = bloodshot.V3.srgb(246u8, 140u8, 52u8)
+    let cream = bloodshot.V3.srgb(244u8, 214u8, 184u8)
+    let blue = bloodshot.V3.srgb(36u8, 176u8, 214u8)
+    let ink = bloodshot.V3.srgb(34u8, 12u8, 20u8)
+    let out = Vec.with_capacity<bloodshot.Paint3D>(m.positions.len())
+    for i in 0..m.positions.len() {
+        let p = m.positions[i]
+        let (k, d, _u) = nearest(b, p)
+        let big = fbm(p, 2.3, 3u32)
+        let cell = n.perlin3(p.x * 17.0, p.y * 17.0, p.z * 17.0).value
+        let speck = n.perlin3(p.x * 46.0, p.y * 46.0, p.z * 46.0).value
+        let c = mixv(rust, dark, step3(-0.12, 0.30, big + 0.35 * cell))
+        c = mixv(c, gold, 0.75 * step3(0.16, 0.50, cell) + 0.35 * step3(0.25, 0.6, speck))
+        c = mixv(c, dark, 0.65 * step3(0.22, 0.55, -speck))
+        let rough: f32 = 0.0
+        if d < 0.06 {
+            let under = p.sub(k.p).unit().dot(k.under)
+            let edge = 0.10 * n.perlin3(p.x * 9.0, p.y * 9.0, p.z * 9.0).value
+            c = mixv(c, cream, step3(0.22, 0.62, under + edge))
+        }
+        for q in rings {
+            let r = q.c.sub(p).length() / q.r
+            if r > 1.5 { continue }
+            let wob = r + 0.13 * cell
+            c = mixv(c, ink, 0.85 * (1.0 - step3(1.10, 1.42, wob)))
+            c = mixv(c, blue, step3(0.50, 0.62, wob) * (1.0 - step3(0.94, 1.06, wob)))
+            rough = -0.10
+        }
+        // Darker creases round the eyes.
+        let e = std.f32.min(p.sub(eye_at(1.0)).length(), p.sub(eye_at(-1.0)).length())
+        c = mixv(c, ink, 0.7 * (1.0 - step3(0.165, 0.205, e)))
+        out.push(bloodshot.Paint3D { tint: unit3(c), source: p, roughness_delta: rough })
+    }
+    out
+}
+
+// Scene -----------------------------------------------------------------------------
+
+pub struct World {
+    priv skin: bloodshot.MeshId
+    priv cup: bloodshot.MeshId
+    priv eye: bloodshot.MeshId
+    priv lens: bloodshot.MeshId
+    priv card: bloodshot.MeshId
+    priv room: bloodshot.MeshId
+    priv cups: Vec<bloodshot.Transform3D>
+    priv grain: bloodshot.Map3D
+    priv tone: bloodshot.Map3D
+}
+
+priv fn eye_mesh() -> bloodshot.Mesh3D { bloodshot.Mesh3D.icosphere(EYE, 7u32) }
+/// Amber iris with a wide dark slit, painted on the ball. Local +Z looks out.
+priv fn eye_paint(m: bloodshot.Mesh3D) -> Vec<bloodshot.Paint3D> {
+    let n = bloodshot.Noise { seed: 5u32 }
+    let out: Vec<bloodshot.Paint3D> = []
+    for p in m.positions {
+        let q = p.mul(1.0 / EYE)
+        let r = std.f32.sqrt(q.x * q.x + q.y * q.y)
+        let a = std.f32.atan2(q.y, q.x)
+        let ray = 0.5 + 0.9 * n.perlin3(std.f32.cos(a) * 9.0, std.f32.sin(a) * 9.0, r * 2.2).value
+        let iris = mixv(bloodshot.V3.srgb(255u8, 176u8, 40u8), bloodshot.V3.srgb(150u8, 48u8, 8u8), ui.clamp01(0.75 * r + 0.55 * (ray - 0.5)))
+        let c = mixv(iris, bloodshot.V3.srgb(20u8, 8u8, 8u8), step3(0.70, 0.80, r))
+        let slit = std.f32.sqrt(q.x * q.x * 0.55 + (q.y + 0.10 * q.x * q.x) * (q.y + 0.10 * q.x * q.x) * 6.5)
+        c = mixv(v(0.002, 0.002, 0.003), c, step3(0.34, 0.40, slit))
+        if q.z < 0.0 { c = v(0.02, 0.008, 0.006) }
+        out.push(bloodshot.Paint3D { tint: unit3(c), source: p })
+    }
+    out
+}
+
+priv fn camera(t: f32) -> bloodshot.Camera3D {
+    let a = angle(t)
+    let eye = v(8.6 * std.f32.sin(a), 2.35, 8.6 * std.f32.cos(a))
+    bloodshot.Camera3D.photograph(eye, v(0.0, 0.80, 0.0), 8.2, 0.24, 0.50, 16.0)
+}
+priv const LENGTH_S: f32 = 5.0
+/// One full turn at an even speed: the last frame meets the first.
+priv fn angle(t: f32) -> f32 { -0.35 + std.f32.TAU * t / LENGTH_S }
+
+priv fn round(p: bloodshot.V3, a: f32) -> bloodshot.V3 { turn(p, v(0.0, 1.0, 0.0), a) }
+
+impl bloodshot.Painter for World {
+    fn draw(r: World, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v0: ui.View<bloodshot.PreviewMsg>) {
+        v0.stack("scene", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v =>
+            let t = bloodshot.secs(sample.t_ns)
+            let a = angle(t)
+            stage.scene3d.begin(camera(t), bloodshot.Trace3D { spp: 32u32, bounces: 6u32, environment: v(0.62, 0.59, 0.53), exposure: 1.22 })
+            stage.scene3d.instance(r.skin, bloodshot.Transform3D {}, bloodshot.Material3D {
+                albedo: v(1.0, 1.0, 1.0), roughness: 0.46, base_ior: 1.42, clearcoat: 0.55, coat_roughness: 0.20, coat_ior: 1.40
+                albedo_map: r.tone, normal_map: r.grain, triplanar_scale: 1.25, normal_strength: 1.7, subsurface: 0.004, matte_group: 1u8
+            })
+            let cup = bloodshot.Material3D { matte_group: 1u8, albedo: bloodshot.V3.srgb(247u8, 222u8, 196u8), roughness: 0.38, clearcoat: 0.6, coat_roughness: 0.15, coat_ior: 1.4, subsurface: 0.004 }
+            for x in r.cups { stage.scene3d.instance(r.cup, x, cup) }
+            for s in [-1.0f32, 1.0f32] {
+                let at = bloodshot.Transform3D.at(eye_at(s)).yaw(s * 0.62)
+                stage.scene3d.instance(r.eye, at, bloodshot.Material3D { albedo: v(1.0, 1.0, 1.0), roughness: 0.25, clearcoat: 1.0, coat_roughness: 0.02, coat_ior: 1.5, matte_group: 1u8 })
+            }
+            stage.scene3d.instance(r.room, bloodshot.Transform3D.at(v(0.0, -0.62, 0.0)).rotated_about(v(0.0, 1.0, 0.0), a), bloodshot.Material3D { albedo: bloodshot.V3.srgb(238u8, 229u8, 209u8), roughness: 0.95 })
+            let o = v(0.0, 0.95, 0.0)
+            let up = v(0.0, 1.0, 0.0)
+            stage.scene3d.area_light(r.card, round(v(-3.4, 5.0, 3.6), a), o, up, 3.0, 3.0, v(560.0, 535.0, 490.0))
+            stage.scene3d.area_light(r.card, round(v(4.4, 2.6, 2.4), a), o, up, 2.2, 3.4, v(150.0, 150.0, 155.0))
+            stage.scene3d.area_light(r.card, round(v(2.6, 4.2, -4.2), a), o, up, 2.0, 3.0, v(330.0, 310.0, 280.0))
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { log_contrast: 1.08, bloom_threshold: 1.4, bloom_intensity: 0.03, bloom_radius_px: 18.0, vignette: 0.0 })
+        }
+    }
+}
+
+priv fn film(grid: u32) -> bloodshot.Scene<World> fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let knots: Vec<Knot> = []
+    let hulls: Vec<Hull> = []
+    let cups: Vec<bloodshot.Transform3D> = []
+    for plan in plans() {
+        let arm = walk(plan)
+        for h in 0..KNOTS / GROUP {
+            let mid = arm[h * GROUP + GROUP / 2].p
+            let r: f32 = 0.0
+            for i in h * GROUP..std.num.min<u64>((h + 1) * GROUP + 1, KNOTS) { r = std.f32.max(r, arm[i].p.sub(mid).length() + arm[i].r) }
+            hulls.push(Hull { c: mid, r })
+        }
+        // Two rows of suckers, large near the head and tiny at the tip.
+        let s: f32 = 0.20
+        let odd = false
+        let ds = plan.len / (KNOTS - 1).to_f32()
+        while s < plan.len * 0.985 {
+            let f = s / ds
+            let i = std.num.min<u64>(f.to_u64(), KNOTS - 2)
+            let w = f - i.to_f32()
+            let k = arm[i]
+            let p = mixv(k.p, arm[i + 1].p, w)
+            let rad = k.r + (arm[i + 1].r - k.r) * w
+            let side = if odd { 1.0 } else { -1.0 }
+            let dir = k.under.mul(0.86).add(k.side.mul(0.50 * side)).unit()
+            // The same flattened distance as the body, so each sucker sits on the skin.
+            let sink = rad / std.f32.sqrt(1.0 + 0.55 * 0.74)
+            let size = rad * 0.43
+            cups.push(bloodshot.Transform3D.align_y(p.add(dir.mul(sink * 0.97)), dir).scaled(size, size, size))
+            s += size * 1.12
+            odd = !odd
+        }
+        for k in arm { knots.push(k) }
+    }
+    let body = Body { knots: move knots, hulls: move hulls, fine: 1.0 }
+    let lo = v(-2.4, -0.60, -2.4)
+    let hi = v(2.4, 2.60, 2.4)
+    let cell: f32 = grid.to_f32() * 0.0001
+    let made = bloodshot.sdf_mesh_field(body, bloodshot.SdfGrid {
+        min: lo, max: hi, nx: ((hi.x - lo.x) / cell).to_u32(), ny: ((hi.y - lo.y) / cell).to_u32(), nz: ((hi.z - lo.z) / cell).to_u32(), lipschitz: 2.2
+    })?
+    let mesh = move made.mesh
+    bloodshot.sdf_recompute_normals(mut mesh, body, 0.004)
+    let paint = paint_body(body, mesh)
+    let n: u32 = 1024
+    let (spot, edge) = bloodshot.worley_tile(n, n, 46u32, 46u32, 9u32)
+    let fine = bloodshot.fbm_tile(n, n, 30u32, 5u32, 12u32)
+    let broad = bloodshot.fbm_tile(n, n, 9u32, 4u32, 4u32)
+    let pebble = edge.smoothstep(0.0, 0.42)
+    let height = pebble.scale(0.055).add(fine.scale(0.10)).add(spot.scale(-0.03))
+    let eye = eye_mesh()
+    let eyes = eye_paint(eye)
+    let world = World {
+        skin: g.painted_mesh(move mesh, paint.view_of())?
+        cup: g.add(bloodshot.Mesh3D.lathe([
+            bloodshot.profile3d(0.0, -0.45), bloodshot.profile3d(0.62, -0.42), bloodshot.profile3d(0.70, -0.10), bloodshot.profile3d(0.92, 0.10)
+            bloodshot.profile3d(1.02, 0.24), bloodshot.profile3d(1.00, 0.36), bloodshot.profile3d(0.88, 0.43), bloodshot.profile3d(0.72, 0.38)
+            bloodshot.profile3d(0.56, 0.20), bloodshot.profile3d(0.36, 0.06), bloodshot.profile3d(0.14, 0.02), bloodshot.profile3d(0.0, 0.02)
+        ], 28))
+        eye: g.painted_mesh(move eye, eyes.view_of())?
+        lens: g.add(bloodshot.Mesh3D.panel()), card: g.add(bloodshot.Mesh3D.panel())
+        room: g.add(bloodshot.Mesh3D.cyclorama(60.0, 16.0, -9.0, 5.0, 24.0))
+        cups: move cups
+        grain: height.to_normal(16.0, .Repeat).upload_normal16(mut g)?
+        tone: pebble.fma(0.62, 0.38).mul(fine.fma(0.5, 0.72)).mul(broad.fma(0.5, 0.75)).clamp(0.0, 1.0).upload_linear(mut g)?
+    }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Turn")
+    seq.seek(bloodshot.ms(5000))
+    let hd = bloodshot.CanvasSpec.hd1080p60()
+    bloodshot.Scene<World> {
+        title: "Octopus", duration_ns: bloodshot.ms(5000), rig: move world, geometry: move g
+        spec: bloodshot.CanvasSpec { fps: bloodshot.Fps(24u32), ..hd }, tl: seq.compile_timeline()?, audio: []
+    }
+}
+
+priv fn controls(mut p: bloodshot.FilmParams) -> Result<u32, bloodshot.Error> {
+    try { .Ok(p.integer(bloodshot.IntParam { name: "cell", initial: 85, min: 50, max: 300, help: "Size of the sculpting grid, in 0.0001 units" })?.to_u32()) } catch { e => .Err(e) }
+}
+priv fn build_film(s: u32) -> Result<bloodshot.Scene<World>, bloodshot.Error> { try { .Ok(film(s)?) } catch { e => .Err(e) } }
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } { bloodshot.run_parametric_cli(std.os.args(), controls, build_film) }
+}
