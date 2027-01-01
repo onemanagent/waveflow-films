@@ -696,7 +696,7 @@ priv fn camera(t: f32) -> bloodshot.Camera3D {
     let tilt = mixf(0.86, 1.5600, plan)
     let turn = mixf(0.30, 0.0, plan) + side
     let r = mixf(32.0, 29.8, plan) + 4.5 * part(t, 50.0, 90.0) * (1.0 - part(t, 98.0, 132.0))
-    let o = v(mixf(1.1, 1.1, plan), 0.4, mixf(0.75, 0.75, plan))
+    let o = v(mixf(1.1, 1.1, plan), 0.4, 0.15 - 1.1 * part(t, 50.0, 90.0) * (1.0 - part(t, 98.0, 132.0)))
     let eye = o.add(v(r * std.f32.cos(tilt) * std.f32.sin(turn), r * std.f32.sin(tilt), r * std.f32.cos(tilt) * std.f32.cos(turn)))
     bloodshot.Camera3D.photograph(eye, o, r, 0.24, 0.62, 0.0)
 }
