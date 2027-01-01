@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Copies the program, ffmpeg, the software Vulkan driver and the libraries they load (all but glibc) into one folder.
+# Copies the program, ffmpeg, the CPU part of Open Image Denoise, the software Vulkan driver and the libraries they load (all but glibc) into one folder.
 set -euo pipefail
-film="$1" ffmpeg="$2" out="$3"
+film="$1" ffmpeg="$2" oidn="$3" out="$4"
 rm -rf "$out"; mkdir -p "$out/lib"
 cp "$film" "$out/waveflow3d"; cp "$ffmpeg" "$out/ffmpeg"
+mkdir "$out/oidn"; cp -L "$oidn/bin/oidnDenoise" "$oidn"/lib/libOpenImageDenoise.so.2 "$oidn"/lib/libOpenImageDenoise_core.so.* "$oidn"/lib/libOpenImageDenoise_device_cpu.so.* "$oidn"/lib/libtbb.so.12 "$out/oidn/"
 lvp=$(find /usr/lib/x86_64-linux-gnu -name 'libvulkan_lvp.so' | head -1); vk=/usr/lib/x86_64-linux-gnu/libvulkan.so.1
 cp -L "$lvp" "$vk" "$out/lib/"
 for f in "$film" "$ffmpeg" "$lvp" "$vk"; do ldd "$f"; done | awk '$2=="=>" && $3 ~ /^\// {print $3}' | sort -u |

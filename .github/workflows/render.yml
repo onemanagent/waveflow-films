@@ -69,6 +69,7 @@ jobs:
         with: { path: bundle, key: "${{ needs.prepare.outputs.key }}", fail-on-cache-miss: true }
       - uses: actions/download-artifact@v4
         with: { name: logo, path: work }
+      - run: "pip install -q --disable-pip-version-check --only-binary=:all: numpy==2.4.6 OpenEXR==3.5.5 pillow==12.3.0"
       - env: { JOB: "${{ needs.prepare.outputs.job }}" }
         run: |
           bash scripts/seal.sh open "$RUNNER_TEMP/token" work/logo.svg
