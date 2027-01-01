@@ -1,0 +1,759 @@
+/// Waveflow test: an apartment of our own, cut open from above. The camera goes from a tilted view to a plan,
+/// then one layer of lines lights up at a time: water, then electricity. A pure function of time.
+namespace bloodshot.flat
+// Waveflow material library for Blood. Paste this before the scene's main code (every name starts with mat_).
+//
+//   let look = mat_load(mut g, "/path/materiales/metal/lamina_antideslizante", "real", bloodshot.v3(1.0, 0.3, 0.0))?
+//
+// The folder holds color.jpg normal.jpg rough.jpg metal.jpg alpha.jpg gray.jpg height.png and numeros.txt. Missing maps are skipped.
+// Styles: real, mojado, arcilla, marca (uses the color), oro, cristal, ilustrado.
+// Load each folder once per film, in the function that builds the scene: it needs { std.sys.Fs }.
+// Tile with the mesh UVs and uv_scale on things that move. For ground and walls set triplanar_scale = 1 / size_m.
+
+priv fn mat_num(text: str, name: str, initial: f32) -> f32 {
+    for line in text.split("\n") {
+        let w = line.split(" ")
+        if w.len() >= 2 && w[0] == name { return (std.num.parse_f64(w[1]) ?? initial.to_f64()).to_f32() }
+    }
+    initial
+}
+priv fn mat_rgb(text: str, name: str, c: f32) -> bloodshot.V3 {
+    bloodshot.v3(mat_num(text, "${name}_r", c), mat_num(text, "${name}_g", c), mat_num(text, "${name}_b", c))
+}
+priv fn mat_map(mut g: bloodshot.Geometry3D, path: str) -> bloodshot.Map3D needs { std.sys.Fs } fails { bloodshot.Error } {
+    let bytes: Vec<u8> = std.sys.Fs.read(path) catch { _ => [] }
+    if bytes.len() < 16 { return bloodshot.Map3D {} }
+    g.encoded_image(bytes)?
+}
+priv fn mat_load(mut g: bloodshot.Geometry3D, folder: str, style: str, color: bloodshot.V3) -> bloodshot.Material3D needs { std.sys.Fs } fails { bloodshot.Error } {
+    let t = std.sys.Fs.read_text("$folder/numeros.txt") catch { _ => { fail bloodshot.err(bloodshot.ErrorKind.Io, "mat_load: no material in $folder") } }
+    let normal = mat_map(mut g, "$folder/normal.jpg")?
+    let alpha = mat_map(mut g, "$folder/alpha.jpg")?
+    let n = mat_num(t, "normal", 1.0)
+    let base = bloodshot.Material3D { normal_map: normal, normal_strength: n, specular_aa: 1.0, alpha_map: alpha }
+    if style == "arcilla" { return bloodshot.Material3D { albedo: bloodshot.v3(0.80, 0.78, 0.75), roughness: 0.9, ..base.clone() } }
+    if style == "oro" { return bloodshot.Material3D { albedo: bloodshot.v3(1.0, 0.68, 0.27), metallic: 1.0, roughness: 0.2, ..base.clone() } }
+    if style == "cristal" { return bloodshot.Material3D { albedo: bloodshot.v3(1.0, 1.0, 1.0), roughness: 0.0, ior: 1.5, transparent_shadows: true, ..base.clone() } }
+    let gray = style == "marca"
+    let map = mat_map(mut g, if gray { "$folder/gray.jpg" } else { "$folder/color.jpg" })?
+    let tint = mat_rgb(t, "tint", 1.0)
+    let real = bloodshot.Material3D {
+        albedo: if gray { color } else { tint }, albedo_map: map
+        roughness: mat_num(t, "rough", 1.0), roughness_map: mat_map(mut g, "$folder/rough.jpg")?
+        metallic: mat_num(t, "metal", 0.0), metallic_map: mat_map(mut g, "$folder/metal.jpg")?
+        clearcoat: mat_num(t, "coat", 0.0), coat_roughness: mat_num(t, "coat_rough", 0.08), fuzz_weight: mat_num(t, "fuzz", 0.0)
+        subsurface: mat_num(t, "sss", 0.0), anisotropy: mat_num(t, "aniso", 0.0), film_thickness_nm: mat_num(t, "film", 0.0)
+        ior: mat_num(t, "ior", 0.0), transmission_roughness: mat_num(t, "trough", 0.0), sigma_a: mat_rgb(t, "absorb", 0.0)
+        ..base.clone()
+    }
+    if style == "mojado" {
+        return bloodshot.Material3D { albedo: real.albedo.mul(0.55), roughness: real.roughness * 0.5, clearcoat: 1.0, coat_roughness: 0.03, coat_ior: 1.333, fuzz_weight: 0.0, ..real.clone() }
+    }
+    if style == "ilustrado" { return bloodshot.Material3D { print_color: tint, print_mix: 0.72, clearcoat: 0.0, fuzz_weight: 0.0, metallic: 0.0, ..real.clone() } }
+    real
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+priv fn mixf(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+priv fn mixv(a: bloodshot.V3, b: bloodshot.V3, t: f32) -> bloodshot.V3 { a.add(b.sub(a).mul(t)) }
+priv fn ease(x: f32) -> f32 { bloodshot.smoother(ui.clamp01(x)) }
+priv fn part(t: f32, a: f32, b: f32) -> f32 { ease((t * 24.0 - a) / (b - a)) }
+priv fn rnd(i: u32, k: u32) -> f32 {
+    let x = std.f32.sin(i.to_f32() * 12.9898 + k.to_f32() * 78.233 + 1.7) * 4375.853
+    x - std.f32.floor(x)
+}
+
+@derive(Copy)
+priv enum Mat { Wall, WallCut, Oak0, Oak1, Oak2, Oak3, Tile, TileDark, Linen, Cream, Sand, Clay, Ink, Walnut, White, Steel, Black, Leaf, Leaf2, Pot, Bulb, Shade, Glass, Mirror, Deck, Green, Brass, Rug, Wool, Stone, Water, Paper, Paint }
+
+priv fn d(c: bloodshot.V3, r: f32) -> bloodshot.Material3D { bloodshot.Material3D { albedo: c, roughness: r, matte_group: 1u8 } }
+priv fn c(r: u8, g: u8, b: u8) -> bloodshot.V3 { bloodshot.V3.srgb(r, g, b) }
+priv fn mat(m: Mat) -> bloodshot.Material3D {
+    match m {
+        .Wall => d(c(236u8, 232u8, 224u8), 0.9)
+        .WallCut => d(c(196u8, 200u8, 206u8), 0.8)
+        .Oak0 => d(c(196u8, 158u8, 116u8), 0.48)
+        .Oak1 => d(c(184u8, 145u8, 103u8), 0.50)
+        .Oak2 => d(c(206u8, 170u8, 128u8), 0.46)
+        .Oak3 => d(c(174u8, 134u8, 94u8), 0.52)
+        .Tile => bloodshot.Material3D { albedo: c(214u8, 216u8, 212u8), roughness: 0.22, clearcoat: 0.5, coat_roughness: 0.1, coat_ior: 1.5, matte_group: 1u8 }
+        .TileDark => bloodshot.Material3D { albedo: c(62u8, 92u8, 88u8), roughness: 0.25, clearcoat: 0.6, coat_roughness: 0.08, coat_ior: 1.5, matte_group: 1u8 }
+        .Linen => d(c(222u8, 212u8, 196u8), 0.95)
+        .Cream => d(c(240u8, 234u8, 222u8), 0.95)
+        .Sand => d(c(190u8, 160u8, 122u8), 0.95)
+        .Clay => d(c(186u8, 92u8, 62u8), 0.92)
+        .Ink => d(c(44u8, 52u8, 66u8), 0.9)
+        .Walnut => d(c(92u8, 58u8, 40u8), 0.42)
+        .White => bloodshot.Material3D { albedo: v(0.82, 0.82, 0.81), roughness: 0.25, clearcoat: 0.8, coat_roughness: 0.06, coat_ior: 1.5, matte_group: 1u8 }
+        .Steel => bloodshot.Material3D { albedo: v(0.62, 0.62, 0.61), metallic: 1.0, roughness: 0.28, matte_group: 1u8 }
+        .Black => bloodshot.Material3D { albedo: v(0.02, 0.02, 0.022), roughness: 0.16, clearcoat: 0.8, coat_roughness: 0.05, coat_ior: 1.5, matte_group: 1u8 }
+        .Leaf => d(c(64u8, 104u8, 58u8), 0.6)
+        .Leaf2 => d(c(96u8, 134u8, 70u8), 0.6)
+        .Pot => d(c(206u8, 190u8, 170u8), 0.8)
+        .Bulb => bloodshot.Material3D { albedo: v(0.0, 0.0, 0.0), emission: v(150.0, 92.0, 44.0), matte_group: 1u8 }
+        .Shade => bloodshot.Material3D { albedo: c(246u8, 226u8, 192u8), roughness: 0.9, emission: v(1.7, 1.15, 0.62), matte_group: 1u8 }
+        .Glass => bloodshot.Material3D { albedo: v(0.30, 0.40, 0.44), roughness: 0.06, clearcoat: 1.0, coat_roughness: 0.02, coat_ior: 1.5, matte_group: 1u8 }
+        .Mirror => bloodshot.Material3D { albedo: v(0.86, 0.88, 0.88), metallic: 1.0, roughness: 0.03, matte_group: 1u8 }
+        .Deck => d(c(150u8, 112u8, 80u8), 0.7)
+        .Green => d(c(72u8, 98u8, 84u8), 0.94)
+        .Brass => bloodshot.Material3D { albedo: v(0.80, 0.56, 0.26), metallic: 1.0, roughness: 0.25, matte_group: 1u8 }
+        .Rug => d(c(214u8, 198u8, 172u8), 1.0)
+        .Wool => d(c(118u8, 74u8, 58u8), 1.0)
+        .Stone => bloodshot.Material3D { albedo: c(228u8, 224u8, 216u8), roughness: 0.20, clearcoat: 0.6, coat_roughness: 0.06, coat_ior: 1.5, matte_group: 1u8 }
+        .Water => bloodshot.Material3D { albedo: v(0.35, 0.56, 0.60), roughness: 0.03, clearcoat: 1.0, coat_roughness: 0.01, coat_ior: 1.4, matte_group: 1u8 }
+        .Paint => bloodshot.Material3D { albedo: c(62u8, 88u8, 74u8), roughness: 0.42, clearcoat: 0.25, coat_roughness: 0.25, coat_ior: 1.5, matte_group: 1u8 }
+        .Paper => d(c(232u8, 214u8, 180u8), 0.9)
+    }
+}
+
+/// Real surfaces from the library, in real sizes: `per` is how many metres one picture covers.
+priv struct Skins { oak: bloodshot.Material3D, walnut: bloodshot.Material3D, teak: bloodshot.Material3D, linen: bloodshot.Material3D, pile: bloodshot.Material3D, marble: bloodshot.Material3D, plaster: bloodshot.Material3D, brass: bloodshot.Material3D }
+priv fn dye(base: bloodshot.Material3D, tone: bloodshot.V3, per: f32) -> bloodshot.Material3D { bloodshot.Material3D { albedo: tone, triplanar_scale: 1.0 / per, matte_group: 1u8, ..base.clone() } }
+priv fn skin(m: Mat, k: Skins) -> bloodshot.Material3D {
+    let own = mat(m).albedo
+    match m {
+        .Wall => dye(k.plaster, own.mul(1.9), 2.0)
+        .Oak0 => dye(k.oak, own.mul(2.0), 1.1)
+        .Oak1 => dye(k.oak, own.mul(2.0), 1.3)
+        .Oak2 => dye(k.oak, own.mul(2.0), 1.2)
+        .Oak3 => dye(k.oak, own.mul(2.0), 1.4)
+        .Walnut => dye(k.walnut, k.walnut.albedo, 0.9)
+        .Deck => dye(k.teak, k.teak.albedo, 1.2)
+        .Linen => dye(k.linen, own.mul(1.95), 0.35)
+        .Cream => dye(k.linen, own.mul(1.95), 0.35)
+        .Sand => dye(k.linen, own.mul(1.95), 0.35)
+        .Clay => dye(k.linen, own.mul(1.95), 0.35)
+        .Green => dye(k.linen, own.mul(1.95), 0.35)
+        .Rug => dye(k.pile, own.mul(2.0), 0.45)
+        .Wool => dye(k.pile, own.mul(2.0), 0.45)
+        .Stone => dye(k.marble, k.marble.albedo, 1.4)
+        .Brass => dye(k.brass, k.brass.albedo, 0.5)
+        _ => mat(m)
+    }
+}
+
+@derive(Copy)
+priv struct Item { mesh: bloodshot.MeshId, at: bloodshot.Transform3D, m: Mat, kind: u32, no: u32 }
+@derive(Copy)
+priv struct Bit { mesh: bloodshot.MeshId, s: f32, layer: u32 }
+priv struct Kit { items: Vec<Item>, bits: Vec<Bit>, unit: bloodshot.MeshId, soft: bloodshot.MeshId, leaf: bloodshot.MeshId, ball: bloodshot.MeshId, spin: f32, ox: f32, oz: f32, kind: u32, no: u32 }
+priv const FLOOR: u32 = 1u32
+priv const WALL: u32 = 2u32
+priv const RUG: u32 = 3u32
+priv const BED: u32 = 4u32
+priv const NIGHTSTAND: u32 = 5u32
+priv const LAMP: u32 = 6u32
+priv const SIDEBOARD: u32 = 7u32
+priv const BOOKS: u32 = 8u32
+priv const PLANT: u32 = 9u32
+priv const WARDROBE: u32 = 10u32
+priv const TUB: u32 = 11u32
+priv const TAP: u32 = 12u32
+priv const BASIN: u32 = 13u32
+priv const MIRROR: u32 = 14u32
+priv const TOILET: u32 = 15u32
+priv const MAT: u32 = 16u32
+priv const SHELF: u32 = 17u32
+priv const TOWELS: u32 = 18u32
+priv const COUNTER: u32 = 19u32
+priv const HOB: u32 = 20u32
+priv const PAN: u32 = 21u32
+priv const SINK: u32 = 22u32
+priv const FRIDGE: u32 = 23u32
+priv const BOTTLES: u32 = 24u32
+priv const ISLAND: u32 = 25u32
+priv const BOWL: u32 = 26u32
+priv const FRUIT: u32 = 27u32
+priv const STOOL: u32 = 28u32
+priv const TABLE: u32 = 29u32
+priv const CHAIR: u32 = 30u32
+priv const PLATE: u32 = 31u32
+priv const SOFA: u32 = 32u32
+priv const POUF: u32 = 33u32
+priv const COFFEE_TABLE: u32 = 34u32
+priv const SIDE_TABLE: u32 = 35u32
+priv const VASE: u32 = 36u32
+priv const TV: u32 = 37u32
+priv const ARMCHAIR: u32 = 38u32
+priv const PICTURE: u32 = 39u32
+priv const SHOWER: u32 = 40u32
+priv const SCREEN: u32 = 41u32
+priv const SHOWER_HEAD: u32 = 42u32
+priv const SHOWER_PIPE: u32 = 43u32
+priv const DESK: u32 = 44u32
+priv const LAPTOP: u32 = 45u32
+priv const LOUNGER: u32 = 46u32
+priv const TERRACE_TABLE: u32 = 47u32
+priv const RAILING: u32 = 48u32
+priv const DOOR: u32 = 49u32
+/// Everything drawn after this belongs to a new thing of this kind, so the check can name it.
+priv fn thing(mut k: Kit, kind: u32) { k.kind = kind; k.no = k.no + 1u32 }
+
+/// Furniture is written in its own place and turned a quarter at a time with `k.spin`, `k.ox`, `k.oz`.
+priv fn place(k: Kit, x: f32, y: f32, z: f32, turn: f32) -> bloodshot.Transform3D {
+    let up = v(0.0, 1.0, 0.0)
+    let base = bloodshot.Transform3D.at(v(k.ox, 0.0, k.oz)).rotated_about(up, k.spin)
+    base.compose(bloodshot.Transform3D.at(v(x, y, z)).rotated_about(up, turn))
+}
+priv fn at(mut k: Kit, x: f32, z: f32, spin: f32) { k.ox = x; k.oz = z; k.spin = spin }
+/// A box that stands on height y.
+priv fn bx(mut k: Kit, mut g: bloodshot.Geometry3D, x: f32, y: f32, z: f32, w: f32, h: f32, d: f32, b: f32, m: Mat) {
+    let r = std.f32.min(b, 0.49 * std.f32.min(w, std.f32.min(h, d)))
+    let mesh = g.add(bloodshot.Mesh3D.slab_segs(v(w, h, d), r, if b > 0.03 { 7 } else { 2 }))
+    let p = place(k, x, y + h * 0.5, z, 0.0)
+    k.items.push(Item { mesh, at: p, m, kind: k.kind, no: k.no })
+}
+priv fn bxr(mut k: Kit, mut g: bloodshot.Geometry3D, x: f32, y: f32, z: f32, w: f32, h: f32, d: f32, b: f32, turn: f32, m: Mat) {
+    let r = std.f32.min(b, 0.49 * std.f32.min(w, std.f32.min(h, d)))
+    let mesh = g.add(bloodshot.Mesh3D.slab_segs(v(w, h, d), r, 6))
+    let p = place(k, x, y + h * 0.5, z, turn)
+    k.items.push(Item { mesh, at: p, m, kind: k.kind, no: k.no })
+}
+priv fn pf(r: f32, y: f32) -> bloodshot.Profile3D { bloodshot.profile3d(r, y) }
+priv fn lathe(mut k: Kit, mut g: bloodshot.Geometry3D, x: f32, y: f32, z: f32, sx: f32, sz: f32, p: [bloodshot.Profile3D], m: Mat) {
+    let mesh = g.add(bloodshot.Mesh3D.lathe(p, 48))
+    let t = place(k, x, y, z, 0.0).scaled(sx, 1.0, sz)
+    k.items.push(Item { mesh, at: t, m, kind: k.kind, no: k.no })
+}
+priv fn legs(mut k: Kit, mut g: bloodshot.Geometry3D, x: f32, z: f32, w: f32, d: f32, h: f32, r: f32, m: Mat) {
+    for a in [-1.0f32, 1.0f32] { for b in [-1.0f32, 1.0f32] { bx(mut k, mut g, x + a * w * 0.5, 0.0, z + b * d * 0.5, r, h, r, 0.006, m) } }
+}
+priv fn plant(mut k: Kit, mut g: bloodshot.Geometry3D, x: f32, z: f32, size: f32, seed: u32, lo: bloodshot.V3, hi: bloodshot.V3) {
+    thing(mut k, PLANT)
+    lathe(mut k, mut g, x, 0.0, z, size, size, [pf(0.0, 0.0), pf(0.15, 0.0), pf(0.20, 0.34), pf(0.17, 0.34), pf(0.16, 0.28), pf(0.0, 0.28)], .Pot)
+    for i in 0u32..64u32 {
+        let a = rnd(i, seed) * std.f32.TAU
+        let e = 0.25 + 1.1 * rnd(i, seed + 1u32)
+        let want = size * (0.35 + 0.55 * rnd(i, seed + 2u32))
+        let dir = v(std.f32.cos(a) * std.f32.cos(e), std.f32.sin(e), std.f32.sin(a) * std.f32.cos(e))
+        let base = place(k, x, 0.28 + 0.40 * size * rnd(i, seed + 3u32), z, 0.0).origin
+        // A leaf that meets a wall or a piece of furniture grows only as far as the free space.
+        let room = std.f32.min((if dir.x > 0.0 { hi.x - base.x } else { lo.x - base.x }) / dir.x, (if dir.z > 0.0 { hi.z - base.z } else { lo.z - base.z }) / dir.z)
+        let len = std.f32.min(want, (room - 0.05) / 1.05)
+        if len < 0.12 { continue }
+        let t = bloodshot.Transform3D.align_y(base.add(dir.mul(len * 0.62)), dir)
+        k.items.push(Item { mesh: k.leaf, at: t.scaled(0.075 * size + 0.02, len * 0.42, 0.012), m: if i % 3u32 == 0u32 { Mat.Leaf2 } else { Mat.Leaf }, kind: k.kind, no: k.no })
+    }
+}
+priv fn lamp(mut k: Kit, mut g: bloodshot.Geometry3D, x: f32, y: f32, z: f32, r: f32, pole: bool) {
+    thing(mut k, LAMP)
+    if pole {
+        lathe(mut k, mut g, x, 0.0, z, 1.0, 1.0, [pf(0.0, 0.0), pf(0.15, 0.0), pf(0.15, 0.02), pf(0.012, 0.03), pf(0.012, y), pf(0.0, y)], .Brass)
+    } else {
+        lathe(mut k, mut g, x, y - 0.16, z, 1.0, 1.0, [pf(0.0, 0.0), pf(0.07, 0.0), pf(0.07, 0.02), pf(0.015, 0.03), pf(0.015, 0.16), pf(0.0, 0.16)], .Brass)
+    }
+    lathe(mut k, mut g, x, y, z, 1.0, 1.0, [pf(r, 0.0), pf(r * 0.78, r * 1.25), pf(r * 0.76, r * 1.25), pf(r * 0.98, 0.0), pf(r, 0.0)], .Shade)
+    let t = place(k, x, y + r * 0.5, z, 0.0)
+    k.items.push(Item { mesh: k.ball, at: t.scaled(0.045, 0.045, 0.045), m: .Bulb, kind: k.kind, no: k.no })
+}
+priv fn bed(mut k: Kit, mut g: bloodshot.Geometry3D, w: f32, head: Mat, cover: Mat, throw: Mat) {
+    thing(mut k, BED)
+    legs(mut k, mut g, 0.0, 0.0, w - 0.20, 1.80, 0.10, 0.06, .Walnut)
+    bx(mut k, mut g, 0.0, 0.08, 0.0, w, 0.22, 2.05, 0.03, .Walnut)
+    bx(mut k, mut g, 0.0, 0.26, 0.0, w - 0.06, 0.24, 1.98, 0.08, .Cream)
+    bx(mut k, mut g, 0.0, 0.10, -1.07, w + 0.16, 0.98, 0.12, 0.055, head)
+    // A cover with soft folds that hangs over the sides.
+    let rings: Vec<Vec<bloodshot.V3>> = []
+    for i in 0..41 {
+        let ring: Vec<bloodshot.V3> = []
+        let u = i.to_f32() / 40.0
+        for j in 0..61 {
+            let q = j.to_f32() / 60.0 * 2.0 - 1.0
+            let half = w * 0.5 + 0.03
+            let flat = ui.clamp01((std.f32.abs(q) - 0.74) / 0.26)
+            let x = q * 1.16 * half
+            let drop = flat * flat * (3.0 - 2.0 * flat)
+            let side = if q < 0.0 { -1.0 } else { 1.0 }
+            let px = if std.f32.abs(x) > half { side * (half + 0.02 * std.f32.sin(u * 31.0)) } else { x }
+            let wob = 0.016 * std.f32.sin(x * 7.0 + u * 9.0) + 0.011 * std.f32.sin(x * 15.0 - u * 21.0 + 1.0) + 0.007 * std.f32.sin(u * 47.0 + x * 5.0)
+            ring.push(v(px, 0.535 + wob - 0.30 * drop, mixf(-0.38, 1.02, u)))
+        }
+        rings.push(move ring)
+    }
+    let sheet = bloodshot.mesh_loft(rings.view_of(), bloodshot.LoftSpec { closed_u: false })
+    let mesh = g.add(move sheet)
+    let p = place(k, 0.0, 0.0, 0.0, 0.0)
+    k.items.push(Item { mesh, at: p, m: cover, kind: k.kind, no: k.no })
+    bx(mut k, mut g, 0.0, 0.50, 0.66, w + 0.07, 0.075, 0.52, 0.035, throw)
+    for s in [-1.0f32, 1.0f32] {
+        bxr(mut k, mut g, s * w * 0.235, 0.50, -0.72, w * 0.42, 0.17, 0.44, 0.08, 0.04 * s, .Cream)
+        bxr(mut k, mut g, s * w * 0.20, 0.58, -0.50, w * 0.30, 0.15, 0.34, 0.07, -0.09 * s, throw)
+    }
+}
+priv fn chair(mut k: Kit, mut g: bloodshot.Geometry3D, x: f32, z: f32, back: f32, m: Mat) {
+    thing(mut k, CHAIR)
+    legs(mut k, mut g, x, z, 0.36, 0.36, 0.44, 0.035, .Walnut)
+    bx(mut k, mut g, x, 0.43, z, 0.44, 0.07, 0.44, 0.03, m)
+    bx(mut k, mut g, x, 0.52, z + back * 0.21, 0.42, 0.34, 0.05, 0.024, m)
+}
+priv fn toilet(mut k: Kit, mut g: bloodshot.Geometry3D, x: f32, z: f32) {
+    thing(mut k, TOILET)
+    bx(mut k, mut g, x, 0.0, z - 0.24, 0.38, 0.82, 0.17, 0.035, .White)
+    lathe(mut k, mut g, x, 0.0, z + 0.10, 0.92, 1.25, [pf(0.0, 0.0), pf(0.13, 0.0), pf(0.13, 0.15), pf(0.20, 0.36), pf(0.20, 0.42), pf(0.18, 0.44), pf(0.0, 0.445)], .White)
+}
+priv fn basin(mut k: Kit, mut g: bloodshot.Geometry3D, x: f32, z: f32, w: f32) {
+    thing(mut k, BASIN)
+    bx(mut k, mut g, x, 0.25, z, w, 0.50, 0.46, 0.015, .Walnut)
+    bx(mut k, mut g, x, 0.75, z, w + 0.04, 0.05, 0.50, 0.012, .Stone)
+    lathe(mut k, mut g, x, 0.80, z + 0.03, 1.15, 0.85, [pf(0.0, 0.01), pf(0.13, 0.02), pf(0.19, 0.11), pf(0.205, 0.11), pf(0.17, 0.0), pf(0.0, 0.0)], .White)
+    bx(mut k, mut g, x, 0.80, z - 0.18, 0.03, 0.20, 0.03, 0.01, .Brass)
+    bx(mut k, mut g, x, 0.98, z - 0.11, 0.025, 0.025, 0.15, 0.008, .Brass)
+}
+priv fn rail(mut k: Kit, mut g: bloodshot.Geometry3D, w: f32, n: u32, seed: u32) {
+    thing(mut k, WARDROBE)
+    // Open wardrobe with hanging clothes.
+    bx(mut k, mut g, 0.0, 0.0, -0.28, w, 2.25, 0.03, 0.005, .Walnut)
+    for s in [-1.0f32, 1.0f32] { bx(mut k, mut g, s * w * 0.5, 0.0, 0.0, 0.035, 2.25, 0.58, 0.006, .Walnut) }
+    bx(mut k, mut g, 0.0, 0.12, 0.0, w, 0.03, 0.56, 0.005, .Walnut)
+    bx(mut k, mut g, 0.0, 1.98, 0.0, w, 0.025, 0.025, 0.01, .Steel)
+    let tones: [Mat; 8] = [.Ink, .Cream, .Clay, .Linen, .Green, .Wool, .Sand, .White]
+    for i in 0u32..n {
+        let x = ((i.to_f32() + 0.5) / n.to_f32() - 0.5) * (w - 0.14)
+        let h = 0.85 + 0.45 * rnd(i, seed)
+        bxr(mut k, mut g, x, 1.95 - h, 0.0, 0.038, h, 0.40 + 0.06 * rnd(i, seed + 1u32), 0.017, 0.10 * (rnd(i, seed + 2u32) - 0.5), tones[(rnd(i, seed + 3u32) * 7.99).to_u64()])
+    }
+    for i in 0u32..3u32 { bx(mut k, mut g, (i.to_f32() - 1.0) * w * 0.3, 0.15, 0.02, w * 0.24, 0.22, 0.36, 0.02, if i == 1u32 { Mat.Sand } else { Mat.Linen }) }
+}
+
+/// Wall along X or Z from a to b at the given line. Doors and windows are gaps: (center, width, sill).
+priv const TALL: f32 = 2.55
+priv fn wall(mut k: Kit, mut g: bloodshot.Geometry3D, alongx: bool, line: f32, a: f32, b: f32, thick: f32, gaps: [bloodshot.V3]) {
+    thing(mut k, WALL)
+    let from = a
+    for i in 0..gaps.len + 1 {
+        let to = if i < gaps.len { gaps[i].x - gaps[i].y * 0.5 } else { b }
+        if to - from > 0.01 { slab(mut k, mut g, alongx, line, from, to, thick, 0.0, TALL) }
+        if i < gaps.len {
+            let q = gaps[i]
+            if q.z > 0.0 {
+                slab(mut k, mut g, alongx, line, q.x - q.y * 0.5, q.x + q.y * 0.5, thick, 0.0, q.z)
+                // Window: frame, glass and a mullion.
+                for s in [-1.0f32, 0.0f32, 1.0f32] { thin(mut k, mut g, alongx, line, q.x + s * (q.y * 0.5 - 0.025), 0.05, 0.07, q.z, TALL - 0.05, .Black) }
+                thin(mut k, mut g, alongx, line, q.x, q.y, 0.07, TALL - 0.09, TALL - 0.03, .Black)
+                thin(mut k, mut g, alongx, line, q.x, q.y, 0.07, q.z, q.z + 0.05, .Black)
+            } else {
+                for s in [-1.0f32, 1.0f32] { thin(mut k, mut g, alongx, line, q.x + s * (q.y * 0.5 - 0.02), 0.04, thick + 0.03, 0.0, 2.12, .Walnut) }
+            }
+            from = q.x + q.y * 0.5
+        }
+    }
+}
+priv fn slab(mut k: Kit, mut g: bloodshot.Geometry3D, alongx: bool, line: f32, a: f32, b: f32, thick: f32, y0: f32, y1: f32) {
+    let c = 0.5 * (a + b)
+    let w = b - a
+    if alongx { bx(mut k, mut g, c, y0, line, w, y1 - y0, thick, 0.004, .Wall) } else { bx(mut k, mut g, line, y0, c, thick, y1 - y0, w, 0.004, .Wall) }
+    // The cut is a darker cap, as on a plan.
+    if y1 > 2.0 { if alongx { bx(mut k, mut g, c, y1, line, w, 0.03, thick, 0.003, .WallCut) } else { bx(mut k, mut g, line, y1, c, thick, 0.03, w, 0.003, .WallCut) } }
+}
+priv fn thin(mut k: Kit, mut g: bloodshot.Geometry3D, alongx: bool, line: f32, c: f32, w: f32, d: f32, y0: f32, y1: f32, m: Mat) {
+    if alongx { bx(mut k, mut g, c, y0, line, w, y1 - y0, d, 0.004, m) } else { bx(mut k, mut g, line, y0, c, d, y1 - y0, w, 0.004, m) }
+}
+priv fn planks(mut k: Kit, mut g: bloodshot.Geometry3D, x0: f32, x1: f32, z0: f32, z1: f32, w: f32, seed: u32, deck: bool) {
+    thing(mut k, FLOOR)
+    let z = z0
+    let row = 0u32
+    while z < z1 - 0.01 {
+        let zw = std.f32.min(w, z1 - z)
+        let x = x0 - (if deck { 0.0 } else { 1.5 * rnd(row, seed) })
+        let n = 0u32
+        while x < x1 - 0.01 {
+            let e = std.f32.min(x + (if deck { 9.0 } else { 1.5 }), x1)
+            let s = std.f32.max(x, x0)
+            if e - s > 0.02 {
+                let tone = (rnd(row * 31u32 + n, seed + 1u32) * 3.99).to_u32()
+                let m = if deck { Mat.Deck } else if tone == 0u32 { Mat.Oak0 } else if tone == 1u32 { Mat.Oak1 } else if tone == 2u32 { Mat.Oak2 } else { Mat.Oak3 }
+                bx(mut k, mut g, 0.5 * (s + e), -0.04, z + zw * 0.5, e - s - 0.004, 0.04, zw - (if deck { 0.018 } else { 0.004 }), 0.0025, m)
+            }
+            x = e + 0.0
+            n = n + 1u32
+        }
+        z = z + w
+        row = row + 1u32
+    }
+}
+priv fn tiles(mut k: Kit, x0: f32, x1: f32, z0: f32, z1: f32, n: u32, m: u32, kind: Mat) {
+    thing(mut k, FLOOR)
+    let dx = (x1 - x0) / n.to_f32()
+    let dz = (z1 - z0) / m.to_f32()
+    for i in 0u32..n { for j in 0u32..m {
+        let t = bloodshot.Transform3D.at(v(x0 + dx * (i.to_f32() + 0.5), -0.02, z0 + dz * (j.to_f32() + 0.5)))
+        k.items.push(Item { mesh: k.unit, at: t.scaled(dx - 0.008, 0.04, dz - 0.008), m: kind, kind: k.kind, no: k.no })
+    } }
+}
+/// A line of a service layer, split in short pieces so that light can run along it.
+priv fn line(mut k: Kit, mut g: bloodshot.Geometry3D, layer: u32, start: f32, pts: [bloodshot.V3]) {
+    thing(mut k, 0u32)
+    let s = start
+    for i in 0..pts.len - 1 {
+        let a = pts[i]
+        let b = pts[i + 1]
+        let d = b.sub(a)
+        let len = d.length()
+        let n = std.f32.ceil(len / 0.16).to_u32()
+        let ball = g.add(bloodshot.Mesh3D.icosphere(0.026, 2u32))
+        k.items.push(Item { mesh: ball, at: bloodshot.Transform3D.at(v(0.0, -50.0, 0.0)), m: .Steel, kind: k.kind, no: k.no })
+        for j in 0u32..n {
+            let u0 = j.to_f32() / n.to_f32()
+            let u1 = (j.to_f32() + 1.0) / n.to_f32()
+            let c = a.add(d.mul(0.5 * (u0 + u1)))
+            let m = bloodshot.Mesh3D.lathe([pf(0.0, -0.5), pf(0.024, -0.5), pf(0.024, 0.5), pf(0.0, 0.5)], 12)
+            bloodshot.mesh_transform(mut m, bloodshot.Transform3D.align_y(c, d).scaled(1.0, len / n.to_f32() + 0.004, 1.0))
+            k.bits.push(Bit { mesh: g.add(move m), s: s + len * 0.5 * (u0 + u1), layer })
+        }
+        let knee = bloodshot.Mesh3D.icosphere(if i + 2 == pts.len { 0.075 } else { 0.027 }, 2u32)
+        bloodshot.mesh_transform(mut knee, bloodshot.Transform3D.at(b))
+        k.bits.push(Bit { mesh: g.add(move knee), s: s + len, layer })
+        s = s + len
+    }
+}
+
+priv fn build(mut g: bloodshot.Geometry3D) -> Kit fails { bloodshot.Error } {
+    let unit = g.add(bloodshot.Mesh3D.slab_segs(v(1.0, 1.0, 1.0), 0.01, 1))
+    let soft = g.add(bloodshot.Mesh3D.slab_segs(v(1.0, 1.0, 1.0), 0.2, 6))
+    let ball = g.add(bloodshot.Mesh3D.icosphere(1.0, 3u32))
+    let k = Kit { items: [], bits: [], unit, soft, leaf: ball, ball, spin: 0.0, ox: 0.0, oz: 0.0, kind: 0u32, no: 0u32 }
+    // Slab under everything.
+    thing(mut k, FLOOR)
+    bx(mut k, mut g, 0.0, -0.34, -0.5, 12.24, 0.29, 7.24, 0.01, .WallCut)
+    bx(mut k, mut g, 0.6, -0.34, 4.25, 5.64, 0.29, 2.45, 0.01, .WallCut)
+    // Floors.
+    planks(mut k, mut g, -6.0, 6.0, -0.4, 3.0, 0.17, 3u32, false)
+    planks(mut k, mut g, -3.8, 2.4, -4.0, -0.4, 0.17, 9u32, false)
+    planks(mut k, mut g, 4.3, 6.0, -4.0, -0.4, 0.17, 17u32, false)
+    tiles(mut k, -6.0, -3.8, -4.0, -0.4, 5u32, 8u32, .TileDark)
+    tiles(mut k, 2.4, 4.3, -4.0, -0.4, 4u32, 8u32, .Tile)
+    planks(mut k, mut g, -2.1, 3.3, 3.12, 5.4, 0.14, 21u32, true)
+    // Thresholds under the terrace door and the front door.
+    thing(mut k, FLOOR)
+    bx(mut k, mut g, 0.55, -0.04, 3.06, 3.9, 0.04, 0.16, 0.003, .Stone)
+    bx(mut k, mut g, -0.29, -0.04, -4.02, 0.95, 0.04, 0.24, 0.003, .Stone)
+    // Outer walls.
+    wall(mut k, mut g, true, -4.0, -6.12, 6.12, 0.24, [v(-4.9, 0.9, 1.3), v(-2.2, 1.7, 1.1), v(-0.29, 0.95, 0.0), v(1.0, 1.5, 0.9), v(5.15, 0.8, 1.3)])
+    wall(mut k, mut g, false, -6.0, -3.88, 2.88, 0.24, [v(1.4, 1.7, 0.7)])
+    wall(mut k, mut g, false, 6.0, -3.88, 2.88, 0.24, [v(1.2, 1.9, 0.6)])
+    wall(mut k, mut g, true, 3.0, -6.12, 6.12, 0.24, [v(-4.2, 1.5, 0.7), v(0.55, 3.9, 0.02), v(4.3, 1.5, 0.7)])
+    // The front door, closed.
+    thing(mut k, DOOR)
+    bx(mut k, mut g, -0.29, 0.0, -4.0, 0.87, 2.10, 0.05, 0.006, .Paint)
+    bx(mut k, mut g, 0.06, 1.0, -3.95, 0.11, 0.022, 0.03, 0.008, .Brass)
+    // Inner walls.
+    wall(mut k, mut g, false, -2.2, -0.33, 2.88, 0.12, [v(0.25, 0.85, 0.0)])
+    wall(mut k, mut g, true, -0.4, -5.88, -2.14, 0.12, [v(-4.5, 0.85, 0.0)])
+    wall(mut k, mut g, false, -3.8, -3.88, -0.46, 0.12, [])
+    wall(mut k, mut g, false, 2.4, -3.88, 2.88, 0.12, [v(-1.1, 0.85, 0.0), v(0.25, 0.85, 0.0)])
+    wall(mut k, mut g, true, -0.4, 2.46, 5.88, 0.12, [v(5.0, 0.95, 0.0)])
+    wall(mut k, mut g, false, 4.3, -3.88, -0.46, 0.12, [])
+    // Terrace: low wall and planters.
+    thing(mut k, RAILING)
+    bx(mut k, mut g, -2.16, 0.0, 4.26, 0.12, 0.85, 2.28, 0.01, .Wall)
+    bx(mut k, mut g, 3.36, 0.0, 4.26, 0.12, 0.85, 2.28, 0.01, .Wall)
+    bx(mut k, mut g, 0.6, 0.0, 5.44, 5.64, 0.12, 0.12, 0.01, .Wall)
+    for i in 0..29 { bx(mut k, mut g, -2.0 + 0.186 * i.to_f32(), 0.12, 5.44, 0.022, 0.80, 0.022, 0.004, .Black) }
+    bx(mut k, mut g, 0.6, 0.92, 5.44, 5.5, 0.04, 0.07, 0.01, .Walnut)
+
+    // Bedroom on the left.
+    at(mut k, -4.71, 1.55, 1.5708)
+    thing(mut k, RUG)
+    bx(mut k, mut g, 0.0, 0.0, 0.5, 2.7, 0.010, 2.2, 0.01, .Rug)
+    bed(mut k, mut g, 1.7, .Green, .Linen, .Clay)
+    for s in [-1.0f32, 1.0f32] {
+        thing(mut k, NIGHTSTAND)
+        legs(mut k, mut g, s * 1.11, -0.79, 0.32, 0.28, 0.13, 0.025, .Walnut)
+        bx(mut k, mut g, s * 1.11, 0.12, -0.79, 0.42, 0.34, 0.38, 0.015, .Walnut)
+        lamp(mut k, mut g, s * 1.11, 0.62, -0.79, 0.13, false)
+    }
+    at(mut k, -2.555, 1.95, -1.5708)
+    rail(mut k, mut g, 1.7, 19u32, 50u32)
+    at(mut k, 0.0, 0.0, 0.0)
+
+    // Bathroom with a tub.
+    at(mut k, 0.0, 0.0, 0.0)
+    thing(mut k, TUB)
+    bx(mut k, mut g, -5.48, 0.0, -2.95, 0.78, 0.55, 1.75, 0.10, .White)
+    bx(mut k, mut g, -5.48, 0.50, -2.95, 0.60, 0.058, 1.55, 0.028, .Water)
+    thing(mut k, TAP)
+    bx(mut k, mut g, -5.48, 0.55, -3.80, 0.04, 0.35, 0.04, 0.01, .Brass)
+    basin(mut k, mut g, -4.35, -3.635, 0.80)
+    thing(mut k, MIRROR)
+    bx(mut k, mut g, -4.35, 1.10, -3.865, 0.70, 1.0, 0.02, 0.008, .Mirror)
+    at(mut k, -5.50, -1.15, 1.5708)
+    toilet(mut k, mut g, 0.0, 0.0)
+    at(mut k, 0.0, 0.0, 0.0)
+    thing(mut k, MAT)
+    bx(mut k, mut g, -4.75, 0.0, -2.45, 0.55, 0.03, 0.85, 0.014, .Cream)
+    thing(mut k, TOWELS)
+    for i in 0..3 { bx(mut k, mut g, -4.00, 0.62 + 0.10 * i.to_f32(), -1.4, 0.22, 0.10, 0.42, 0.045, if i == 1 { Mat.Clay } else { Mat.Cream }) }
+    thing(mut k, SHELF)
+    bx(mut k, mut g, -3.99, 0.58, -1.4, 0.26, 0.04, 0.6, 0.01, .Walnut)
+    lamp(mut k, mut g, -5.35, 1.75, -1.85, 0.12, true)
+
+    // Kitchen with an island.
+    thing(mut k, COUNTER)
+    bx(mut k, mut g, -2.25, 0.0, -3.59, 2.84, 0.11, 0.52, 0.004, .Black)
+    bx(mut k, mut g, -2.25, 0.10, -3.55, 2.90, 0.80, 0.62, 0.012, .Paint)
+    bx(mut k, mut g, -2.25, 0.90, -3.54, 2.94, 0.045, 0.66, 0.008, .Stone)
+    for i in 0..5 { bx(mut k, mut g, -3.45 + 0.60 * i.to_f32(), 0.72, -3.225, 0.26, 0.018, 0.02, 0.005, .Brass) }
+    thing(mut k, HOB)
+    bx(mut k, mut g, -1.45, 0.942, -3.53, 0.62, 0.012, 0.50, 0.004, .Black)
+    for i in 0..4 { lathe(mut k, mut g, -1.60 + 0.30 * (i % 2).to_f32(), 0.953, -3.65 + 0.25 * (i / 2).to_f32(), 1.0, 1.0, [pf(0.055, 0.0), pf(0.095, 0.0), pf(0.095, 0.004), pf(0.055, 0.004), pf(0.055, 0.0)], .Steel) }
+    thing(mut k, PAN)
+    lathe(mut k, mut g, -1.60, 0.957, -3.65, 1.0, 1.0, [pf(0.0, 0.0), pf(0.10, 0.0), pf(0.105, 0.11), pf(0.098, 0.11), pf(0.095, 0.01), pf(0.0, 0.01)], .Clay)
+    thing(mut k, SINK)
+    bx(mut k, mut g, -2.55, 0.935, -3.53, 0.62, 0.014, 0.42, 0.006, .Steel)
+    bx(mut k, mut g, -2.55, 0.944, -3.53, 0.54, 0.008, 0.34, 0.003, .Black)
+    bx(mut k, mut g, -2.55, 0.945, -3.77, 0.03, 0.30, 0.03, 0.01, .Brass)
+    bx(mut k, mut g, -2.55, 1.22, -3.66, 0.028, 0.028, 0.24, 0.01, .Brass)
+    thing(mut k, FRIDGE)
+    bx(mut k, mut g, -3.50, 0.0, -2.72, 0.50, 2.05, 0.85, 0.02, .Steel)
+    bx(mut k, mut g, -3.24, 0.9, -2.35, 0.03, 0.9, 0.03, 0.01, .Black)
+    thing(mut k, BOTTLES)
+    for i in 0..3 { lathe(mut k, mut g, -3.20 + 0.16 * i.to_f32(), 0.945, -3.66, 1.0, 1.0, [pf(0.0, 0.0), pf(0.05, 0.0), pf(0.055, 0.16), pf(0.02, 0.18), pf(0.02, 0.21), pf(0.0, 0.21)], if i == 1 { Mat.Clay } else { Mat.Cream }) }
+    thing(mut k, ISLAND)
+    bx(mut k, mut g, -1.90, 0.0, -1.75, 1.75, 0.90, 0.80, 0.015, .Oak1)
+    bx(mut k, mut g, -1.90, 0.90, -1.75, 1.95, 0.05, 0.95, 0.010, .Stone)
+    thing(mut k, BOWL)
+    lathe(mut k, mut g, -2.20, 0.95, -1.75, 1.0, 1.0, [pf(0.0, 0.0), pf(0.10, 0.0), pf(0.20, 0.09), pf(0.19, 0.09), pf(0.09, 0.015), pf(0.0, 0.015)], .Walnut)
+    thing(mut k, FRUIT)
+    for i in 0u32..7u32 {
+        let t = bloodshot.Transform3D.at(v(-2.20 + 0.20 * (rnd(i, 61u32) - 0.5), 1.02 + 0.04 * rnd(i, 62u32), -1.75 + 0.20 * (rnd(i, 63u32) - 0.5)))
+        k.items.push(Item { mesh: k.ball, at: t.scaled(0.045, 0.042, 0.045), m: if i % 3u32 == 0u32 { Mat.Leaf2 } else { Mat.Clay }, kind: k.kind, no: k.no })
+    }
+    for i in 0..3 {
+        let x = -2.45 + 0.55 * i.to_f32()
+        thing(mut k, STOOL)
+        lathe(mut k, mut g, x, 0.0, -1.05, 1.0, 1.0, [pf(0.0, 0.0), pf(0.17, 0.0), pf(0.17, 0.02), pf(0.02, 0.03), pf(0.02, 0.62), pf(0.0, 0.62)], .Black)
+        lathe(mut k, mut g, x, 0.62, -1.05, 1.0, 1.0, [pf(0.0, 0.0), pf(0.17, 0.0), pf(0.19, 0.03), pf(0.17, 0.07), pf(0.0, 0.08)], .Wool)
+    }
+
+    // Dining.
+    thing(mut k, RUG)
+    bx(mut k, mut g, 1.05, 0.0, -2.45, 2.1, 0.010, 2.5, 0.01, .Wool)
+    thing(mut k, TABLE)
+    lathe(mut k, mut g, 1.05, 0.0, -2.45, 1.0, 1.35, [pf(0.0, 0.0), pf(0.30, 0.0), pf(0.30, 0.03), pf(0.09, 0.10), pf(0.08, 0.66), pf(0.30, 0.71), pf(0.52, 0.72), pf(0.53, 0.735), pf(0.52, 0.75), pf(0.0, 0.75)], .Walnut)
+    for i in 0..3 {
+        let z = -3.0 + 0.55 * i.to_f32()
+        at(mut k, 0.35, z, 1.5708)
+        chair(mut k, mut g, 0.0, 0.0, -1.0, .Linen)
+        at(mut k, 1.75, z, -1.5708)
+        chair(mut k, mut g, 0.0, 0.0, -1.0, .Linen)
+    }
+    at(mut k, 0.0, 0.0, 0.0)
+    thing(mut k, PLATE)
+    for i in 0..3 { lathe(mut k, mut g, 0.80 + 0.5 * (i % 2).to_f32(), 0.752, -2.95 + 0.5 * i.to_f32(), 1.0, 1.0, [pf(0.0, 0.0), pf(0.09, 0.0), pf(0.13, 0.015), pf(0.13, 0.02), pf(0.08, 0.008), pf(0.0, 0.008)], .White) }
+    lamp(mut k, mut g, 1.05, 0.91, -2.45, 0.10, false)
+    plant(mut k, mut g, 2.08, -3.60, 0.85, 70u32, v(1.60, 0.0, -3.86), v(2.32, 0.0, -3.24))
+
+    // Living room.
+    thing(mut k, RUG)
+    bx(mut k, mut g, 0.25, 0.0, 1.20, 2.9, 0.010, 2.3, 0.01, .Rug)
+    for i in 0..9 { bx(mut k, mut g, 0.25, 0.003, 0.20 + 0.25 * i.to_f32(), 2.7, 0.009, 0.03, 0.004, .Sand) }
+    thing(mut k, SOFA)
+    at(mut k, -0.03, 0.0, 0.0)
+    legs(mut k, mut g, 1.90, 1.77, 0.70, 1.85, 0.12, 0.05, .Walnut)
+    bx(mut k, mut g, 1.90, 0.10, 1.77, 0.90, 0.28, 2.15, 0.05, .Cream)
+    bx(mut k, mut g, 2.24, 0.20, 1.77, 0.22, 0.62, 2.15, 0.08, .Cream)
+    for s in [-1.0f32, 1.0f32] { bx(mut k, mut g, 1.88, 0.20, 1.77 + s * 0.99, 0.92, 0.42, 0.20, 0.08, .Cream) }
+    for i in 0..3 { bx(mut k, mut g, 1.80, 0.36, 1.18 + 0.59 * i.to_f32(), 0.74, 0.17, 0.575, 0.07, .Cream) }
+    bxr(mut k, mut g, 2.02, 0.52, 1.10, 0.16, 0.40, 0.42, 0.07, 0.2, .Clay)
+    bxr(mut k, mut g, 2.02, 0.52, 1.52, 0.16, 0.36, 0.38, 0.07, -0.1, .Green)
+    bxr(mut k, mut g, 2.02, 0.52, 2.44, 0.16, 0.40, 0.42, 0.07, -0.2, .Sand)
+    thing(mut k, POUF)
+    at(mut k, -0.17, 0.0, 0.0)
+    legs(mut k, mut g, 0.95, 2.38, 0.76, 0.50, 0.13, 0.05, .Walnut)
+    bx(mut k, mut g, 0.95, 0.10, 2.38, 1.0, 0.30, 0.72, 0.09, .Cream)
+    at(mut k, 0.0, 0.0, 0.0)
+    thing(mut k, COFFEE_TABLE)
+    lathe(mut k, mut g, 0.40, 0.0, 1.20, 1.0, 1.0, [pf(0.0, 0.0), pf(0.34, 0.0), pf(0.34, 0.03), pf(0.30, 0.30), pf(0.46, 0.33), pf(0.47, 0.35), pf(0.46, 0.37), pf(0.0, 0.37)], .Walnut)
+    thing(mut k, SIDE_TABLE)
+    lathe(mut k, mut g, -0.15, 0.0, 1.62, 1.0, 1.0, [pf(0.0, 0.0), pf(0.22, 0.0), pf(0.20, 0.24), pf(0.28, 0.26), pf(0.28, 0.285), pf(0.0, 0.285)], .Stone)
+    thing(mut k, BOOKS)
+    bxr(mut k, mut g, 0.45, 0.37, 1.10, 0.30, 0.03, 0.22, 0.006, 0.4, .Ink)
+    bxr(mut k, mut g, 0.45, 0.40, 1.10, 0.25, 0.025, 0.18, 0.006, 0.1, .Paper)
+    thing(mut k, VASE)
+    lathe(mut k, mut g, 0.28, 0.37, 1.36, 1.0, 1.0, [pf(0.0, 0.0), pf(0.05, 0.0), pf(0.075, 0.08), pf(0.03, 0.15), pf(0.035, 0.17), pf(0.0, 0.17)], .Clay)
+    thing(mut k, SIDEBOARD)
+    legs(mut k, mut g, -1.90, 1.55, 0.30, 1.40, 0.19, 0.035, .Brass)
+    bx(mut k, mut g, -1.90, 0.18, 1.55, 0.42, 0.38, 1.60, 0.012, .Walnut)
+    thing(mut k, TV)
+    bx(mut k, mut g, -2.112, 0.75, 1.55, 0.05, 0.80, 1.45, 0.012, .Black)
+    thing(mut k, BOOKS)
+    for i in 0u32..13u32 { bx(mut k, mut g, -1.92, 0.56, 0.84 + 0.035 * i.to_f32(), 0.16, 0.17 + 0.06 * rnd(i, 81u32), 0.028, 0.004, if i % 4u32 == 0u32 { Mat.Clay } else if i % 4u32 == 1u32 { Mat.Cream } else if i % 4u32 == 2u32 { Mat.Ink } else { Mat.Sand }) }
+    at(mut k, -0.95, 0.35, 0.7)
+    thing(mut k, ARMCHAIR)
+    bx(mut k, mut g, 0.0, 0.16, 0.0, 0.72, 0.24, 0.70, 0.08, .Clay)
+    bx(mut k, mut g, 0.0, 0.25, -0.30, 0.72, 0.55, 0.18, 0.08, .Clay)
+    for s in [-1.0f32, 1.0f32] { bx(mut k, mut g, s * 0.34, 0.22, 0.0, 0.14, 0.36, 0.66, 0.06, .Clay) }
+    legs(mut k, mut g, 0.0, 0.0, 0.55, 0.52, 0.18, 0.035, .Walnut)
+    at(mut k, 0.0, 0.0, 0.0)
+    lamp(mut k, mut g, -1.82, 0.72, 2.16, 0.13, false)
+    plant(mut k, mut g, -1.86, 2.60, 0.95, 90u32, v(-2.12, 0.0, 2.38), v(-1.30, 0.0, 2.86))
+    thing(mut k, PICTURE)
+    bx(mut k, mut g, 2.32, 1.15, 1.77, 0.03, 0.85, 1.3, 0.008, .Walnut)
+    bx(mut k, mut g, 2.305, 1.19, 1.77, 0.02, 0.77, 1.22, 0.004, .Paper)
+
+    // Bathroom with a shower.
+    basin(mut k, mut g, 3.72, -3.635, 0.72)
+    thing(mut k, MIRROR)
+    bx(mut k, mut g, 3.72, 1.10, -3.865, 0.62, 0.95, 0.02, 0.008, .Mirror)
+    at(mut k, 2.80, -3.50, 0.0)
+    toilet(mut k, mut g, 0.0, 0.0)
+    at(mut k, 0.0, 0.0, 0.0)
+    thing(mut k, SHOWER)
+    bx(mut k, mut g, 3.75, 0.0, -1.05, 0.98, 0.07, 1.05, 0.02, .White)
+    thing(mut k, SCREEN)
+    bx(mut k, mut g, 3.22, 0.0, -1.05, 0.02, 1.95, 1.05, 0.004, .Glass)
+    thing(mut k, SHOWER_PIPE)
+    bx(mut k, mut g, 4.225, 0.9, -1.05, 0.03, 1.15, 0.03, 0.01, .Brass)
+    thing(mut k, SHOWER_HEAD)
+    bx(mut k, mut g, 4.095, 2.03, -1.05, 0.29, 0.025, 0.025, 0.008, .Brass)
+    lathe(mut k, mut g, 3.95, 2.02, -1.05, 1.0, 1.0, [pf(0.0, 0.0), pf(0.13, 0.0), pf(0.13, 0.015), pf(0.0, 0.02)], .Brass)
+    thing(mut k, MAT)
+    bx(mut k, mut g, 3.30, 0.0, -2.35, 0.80, 0.03, 0.55, 0.014, .Sand)
+    lamp(mut k, mut g, 2.72, 1.75, -2.35, 0.11, true)
+
+    // Dressing room.
+    at(mut k, 5.57, -2.55, -1.5708)
+    rail(mut k, mut g, 2.3, 26u32, 110u32)
+    at(mut k, 0.0, 0.0, 0.0)
+    thing(mut k, MIRROR)
+    bx(mut k, mut g, 4.375, 0.25, -2.60, 0.022, 1.75, 0.80, 0.008, .Mirror)
+    lamp(mut k, mut g, 5.15, 1.70, -3.62, 0.10, true)
+
+    // Bedroom on the right.
+    at(mut k, 4.73, 1.50, -1.5708)
+    thing(mut k, RUG)
+    bx(mut k, mut g, 0.0, 0.0, 0.6, 2.5, 0.010, 1.9, 0.01, .Wool)
+    bed(mut k, mut g, 1.6, .Clay, .Cream, .Green)
+    for s in [-1.0f32, 1.0f32] {
+        thing(mut k, NIGHTSTAND)
+        legs(mut k, mut g, s * 1.08, -0.95, 0.32, 0.28, 0.13, 0.025, .Walnut)
+        bx(mut k, mut g, s * 1.08, 0.12, -0.95, 0.40, 0.34, 0.36, 0.015, .Oak2)
+        lamp(mut k, mut g, s * 1.08, 0.62, -0.95, 0.13, false)
+    }
+    at(mut k, 0.0, 0.0, 0.0)
+    thing(mut k, DESK)
+    bx(mut k, mut g, 2.68, 0.68, 1.9, 0.42, 0.04, 1.2, 0.008, .Oak0)
+    for s in [-1.0f32, 1.0f32] { bx(mut k, mut g, 2.68, 0.0, 1.9 + s * 0.55, 0.38, 0.68, 0.035, 0.008, .Oak0) }
+    thing(mut k, LAPTOP)
+    bx(mut k, mut g, 2.62, 0.72, 1.9, 0.20, 0.018, 0.32, 0.006, .Steel)
+    bx(mut k, mut g, 2.52, 0.73, 1.9, 0.014, 0.21, 0.32, 0.005, .Black)
+    at(mut k, 3.12, 1.9, 1.5708)
+    chair(mut k, mut g, 0.0, 0.0, 1.0, .Green)
+    at(mut k, 0.0, 0.0, 0.0)
+
+    // Terrace.
+    for s in [-1.0f32, 1.0f32] {
+        at(mut k, 0.6 + s * 1.75, 4.35, -0.45 * s)
+        thing(mut k, LOUNGER)
+        legs(mut k, mut g, 0.0, 0.0, 0.70, 0.70, 0.15, 0.06, .Oak1)
+        bx(mut k, mut g, 0.0, 0.14, 0.0, 0.82, 0.14, 0.82, 0.02, .Oak1)
+        bx(mut k, mut g, 0.0, 0.27, 0.0, 0.74, 0.15, 0.74, 0.06, .Linen)
+        bx(mut k, mut g, 0.0, 0.34, -0.36, 0.78, 0.42, 0.14, 0.06, .Linen)
+        bxr(mut k, mut g, 0.0, 0.42, -0.16, 0.40, 0.34, 0.14, 0.06, 0.1, if s < 0.0 { Mat.Clay } else { Mat.Green })
+    }
+    at(mut k, 0.0, 0.0, 0.0)
+    thing(mut k, TERRACE_TABLE)
+    lathe(mut k, mut g, 0.6, 0.0, 4.45, 1.0, 1.0, [pf(0.0, 0.0), pf(0.20, 0.0), pf(0.06, 0.05), pf(0.06, 0.34), pf(0.38, 0.36), pf(0.38, 0.39), pf(0.0, 0.39)], .Stone)
+    lamp(mut k, mut g, 0.6, 0.55, 4.45, 0.11, false)
+    plant(mut k, mut g, -1.75, 5.05, 1.0, 150u32, v(-2.08, 0.0, 4.60), v(-1.0, 0.0, 5.35))
+    plant(mut k, mut g, 2.95, 5.05, 1.0, 160u32, v(2.2, 0.0, 4.80), v(3.28, 0.0, 5.35))
+    plant(mut k, mut g, 2.98, 3.44, 0.75, 170u32, v(2.4, 0.0, 3.14), v(3.28, 0.0, 3.85))
+
+    // Water: a riser in the first bathroom feeds the kitchen and the second bathroom.
+    let h: f32 = 2.66
+    line(mut k, mut g, 1u32, 0.0, [v(-5.86, 0.3, -3.86), v(-5.86, h, -3.86), v(-4.35, h, -3.86), v(-2.55, h, -3.86), v(3.72, h, -3.86), v(4.2, h, -3.86), v(4.2, h, -1.05), v(4.2, 2.1, -1.05)])
+    line(mut k, mut g, 1u32, 2.9, [v(-5.50, h, -3.86), v(-5.50, 0.95, -3.84)])
+    line(mut k, mut g, 1u32, 3.9, [v(-4.35, h, -3.86), v(-4.35, 1.05, -3.84)])
+    line(mut k, mut g, 1u32, 5.7, [v(-2.55, h, -3.86), v(-2.55, 1.2, -3.84)])
+    line(mut k, mut g, 1u32, 11.9, [v(3.72, h, -3.86), v(3.72, 1.05, -3.84)])
+    line(mut k, mut g, 1u32, 2.4, [v(-5.86, h, -3.86), v(-5.86, h, -1.15), v(-5.86, 0.9, -1.15)])
+    line(mut k, mut g, 1u32, 11.0, [v(2.80, h, -3.86), v(2.80, 0.9, -3.84)])
+    // Electricity: a board near the door, one loop, a drop to every lamp.
+    line(mut k, mut g, 2u32, 0.0, [v(2.4, 1.3, -0.72), v(2.4, h, -0.72), v(2.4, h, -0.40), v(4.3, h, -0.40), v(5.86, h, -0.40), v(5.86, h, 0.42), v(5.55, 1.0, 0.42)])
+    line(mut k, mut g, 2u32, 6.1, [v(5.86, h, 0.42), v(5.86, h, 2.58), v(5.55, 1.0, 2.58)])
+    line(mut k, mut g, 2u32, 1.7, [v(2.4, h, -0.40), v(2.4, h, 1.25), v(2.4, h, 2.88), v(0.6, h, 2.96), v(-2.2, h, 2.96), v(-2.2, h, -0.40), v(-5.86, h, -0.40), v(-5.86, h, 0.41), v(-5.50, 1.0, 0.44)])
+    line(mut k, mut g, 2u32, 10.4, [v(-2.2, h, 2.16), v(-1.82, 1.05, 2.16)])
+    line(mut k, mut g, 2u32, 14.5, [v(-5.86, h, 0.41), v(-5.86, h, 2.69), v(-5.50, 1.0, 2.66)])
+    line(mut k, mut g, 2u32, 6.8, [v(0.6, h, 2.96), v(0.6, 1.3, 4.45)])
+    line(mut k, mut g, 2u32, 3.6, [v(4.3, h, -0.40), v(4.3, h, -3.62), v(5.15, 2.0, -3.62)])
+    line(mut k, mut g, 2u32, 1.8, [v(2.4, h, -0.72), v(2.4, h, -2.35), v(2.72, 2.05, -2.35)])
+    line(mut k, mut g, 2u32, 3.5, [v(2.4, h, -2.35), v(1.05, 1.3, -2.45)])
+    line(mut k, mut g, 2u32, 11.0, [v(-3.8, h, -0.40), v(-3.8, h, -1.85), v(-5.35, 2.05, -1.85)])
+    move k
+}
+
+pub struct World { priv skins: Skins, priv kit: Kit, priv room: bloodshot.MeshId, priv card: bloodshot.MeshId, priv ids: bool }
+
+priv fn lit(t: f32, layer: u32) -> f32 {
+    if layer == 1u32 { part(t, 54.0, 92.0) * 17.5 } else { part(t, 102.0, 134.0) * 19.0 }
+}
+priv fn on(t: f32, layer: u32) -> f32 {
+    if layer == 1u32 { part(t, 52.0, 60.0) * (1.0 - part(t, 98.0, 110.0)) } else { part(t, 100.0, 108.0) * (1.0 - part(t, 140.0, 156.0)) }
+}
+priv fn camera(t: f32) -> bloodshot.Camera3D {
+    let plan = part(t, 2.0, 44.0) * (1.0 - part(t, 50.0, 90.0))
+    let side = part(t, 50.0, 90.0) * (1.0 - part(t, 98.0, 132.0)) * 0.55 - part(t, 98.0, 132.0) * (1.0 - part(t, 138.0, 166.0)) * 0.42
+    let tilt = mixf(0.86, 1.5600, plan)
+    let turn = mixf(0.30, 0.0, plan) + side
+    let r = mixf(32.0, 29.8, plan) + 4.5 * part(t, 50.0, 90.0) * (1.0 - part(t, 98.0, 132.0))
+    let o = v(mixf(1.1, 1.1, plan), 0.4, mixf(0.75, 0.75, plan))
+    let eye = o.add(v(r * std.f32.cos(tilt) * std.f32.sin(turn), r * std.f32.sin(tilt), r * std.f32.cos(tilt) * std.f32.cos(turn)))
+    bloodshot.Camera3D.photograph(eye, o, r, 0.24, 0.62, 0.0)
+}
+
+impl bloodshot.Painter for World {
+    fn draw(r: World, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v0: ui.View<bloodshot.PreviewMsg>) {
+        v0.stack("scene", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v =>
+            let t = bloodshot.secs(sample.t_ns)
+            stage.scene3d.begin(camera(t), bloodshot.Trace3D { spp: 32u32, bounces: 6u32, environment: v(0.30, 0.38, 0.52), exposure: 1.15 })
+            for it in r.kit.items { stage.scene3d.instance(it.mesh, it.at, if r.ids { bloodshot.Material3D { albedo: v(it.kind.to_f32() / 255.0, (it.no % 16u32).to_f32() / 255.0, (it.no / 16u32).to_f32() / 255.0) } } else { skin(it.m, r.skins) }) }
+            if r.ids { return }
+            for b in r.kit.bits {
+                let show = on(t, b.layer)
+                if show < 0.01 { continue }
+                let head = lit(t, b.layer)
+                if b.s > head + 0.1 { continue }
+                let near = std.f32.exp(-3.0 * std.f32.max(head - b.s, 0.0)) * (1.0 - ui.clamp01((head - 16.5) * 2.0))
+                let c = if b.layer == 1u32 { v(0.25, 2.6, 3.4) } else { v(3.8, 2.3, 0.35) }
+                stage.scene3d.instance(b.mesh, bloodshot.Transform3D {}, bloodshot.Material3D { albedo: v(0.0, 0.0, 0.0), emission: c.mul(show * (1.0 + 2.5 * near)), matte_group: 1u8 })
+            }
+            stage.scene3d.instance(r.room, bloodshot.Transform3D.at(v(0.0, -0.9, 0.0)).scaled(160.0, 1.0, 160.0), bloodshot.Material3D { albedo: bloodshot.V3.srgb(38u8, 66u8, 92u8), roughness: 0.9 })
+            let o = v(0.0, 0.0, 0.0)
+            stage.scene3d.area_light(r.card, v(-15.0, 15.0, 9.0), o, v(0.0, 1.0, 0.0), 6.0, 6.0, v(4200.0, 4000.0, 3700.0))
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { log_contrast: 1.06, bloom_threshold: 1.3, bloom_intensity: 0.07, bloom_radius_px: 14.0, vignette: 0.05 })
+        }
+    }
+}
+
+priv fn film(ids: bool) -> bloodshot.Scene<World> needs { std.sys.Fs, std.sys.Env } fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let kit = build(mut g)?
+    let dir = std.sys.Env.var("FILM_MATERIALS") ?? ""
+    if dir == "" { fail bloodshot.err(bloodshot.ErrorKind.InvalidInput, "set FILM_MATERIALS to the folder with the materials") }
+    let skins = Skins { oak: mat_load(mut g, "$dir/roble", "marca", v(1.0, 1.0, 1.0))?, walnut: mat_load(mut g, "$dir/nogal", "real", v(1.0, 1.0, 1.0))?, teak: mat_load(mut g, "$dir/teca", "real", v(1.0, 1.0, 1.0))?, linen: mat_load(mut g, "$dir/lino", "marca", v(1.0, 1.0, 1.0))?
+        pile: mat_load(mut g, "$dir/alfombra", "marca", v(1.0, 1.0, 1.0))?, marble: mat_load(mut g, "$dir/marmol_blanco", "real", v(1.0, 1.0, 1.0))?, plaster: mat_load(mut g, "$dir/yeso", "marca", v(1.0, 1.0, 1.0))?, brass: mat_load(mut g, "$dir/laton", "real", v(1.0, 1.0, 1.0))? }
+    let world = World { skins: move skins, kit: move kit, room: g.add(bloodshot.Mesh3D.slab_segs(v(1.0, 0.1, 1.0), 0.001, 1)), card: g.add(bloodshot.Mesh3D.panel()), ids }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Start")
+    seq.seek(bloodshot.ms(7042))
+    let hd = bloodshot.CanvasSpec.hd1080p60()
+    bloodshot.Scene<World> {
+        title: "Apartment", duration_ns: bloodshot.ms(7042), rig: move world, geometry: move g
+        spec: bloodshot.CanvasSpec { fps: bloodshot.Fps(24u32), ..hd }, tl: seq.compile_timeline()?, audio: []
+    }
+}
+priv fn controls(mut p: bloodshot.FilmParams) -> Result<u32, bloodshot.Error> {
+    try { .Ok(p.integer(bloodshot.IntParam { name: "ids", initial: 0, min: 0, max: 1, help: "1 paints each thing with its number, for the check" })?.to_u32()) } catch { e => .Err(e) }
+}
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        try {
+            let params = bloodshot.FilmParams.parse(std.os.args()) catch { u => return cli.report(u) }
+            params.apply_cli_overrides()?
+            let k = controls(mut params)?
+            let .Some(opts) = params.finish()? else { return 0u8 }
+            let scene = film(k == 1u32)?
+            bloodshot.run_scene_cli(scene, move opts)
+        } catch { e => { std.sys.Stdio.eprintln("$e"); 1u8 } }
+    }
+}

@@ -1,20 +1,11 @@
 [
  {
-  "film": "scent",
+  "film": "flat",
   "size": "1920x1080",
   "spp": 24,
   "frames": 168,
   "chunk": 9,
   "set": "",
-  "why": "Draw both films with the kit inside"
- },
- {
-  "film": "again",
-  "size": "1920x1080",
-  "spp": 24,
-  "frames": 168,
-  "chunk": 9,
-  "set": "",
-  "why": "Draw both films with the kit inside"
+  "why": "Draw the apartment"
  }
 ]
