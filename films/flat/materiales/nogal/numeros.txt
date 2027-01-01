@@ -1,0 +1,2 @@
+coat 0.6
+coat_rough 0.12

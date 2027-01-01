@@ -1,0 +1,53 @@
+# Draws the test films for web pages, frame by frame, with a mask of the object. Runs only on this branch.
+name: Web tests
+on: { push: { branches: [claude/web-tests], paths: ["films/jobs.json", ".github/workflows/web-tests.yml"] } }
+permissions: { contents: read }
+concurrency: { group: "web-tests-${{ github.run_number }}", cancel-in-progress: true }
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    outputs: { parts: "${{ steps.parts.outputs.parts }}", key: "${{ steps.key.outputs.key }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - id: parts
+        run: |
+          echo "parts=$(jq -c '[.[] | . as $j | range(0; .frames; .chunk) | {film: $j.film, size: $j.size, spp: $j.spp, set: $j.set, from: ., to: ([. + $j.chunk, $j.frames] | min)}]' films/jobs.json)" >> "$GITHUB_OUTPUT"
+      - id: key
+        run: echo "key=web-${{ hashFiles('films/*/main.blood', 'scripts/build.sh', 'scripts/pack.sh') }}" >> "$GITHUB_OUTPUT"
+      - id: cache
+        uses: actions/cache@v4
+        with: { path: bundle, key: "${{ steps.key.outputs.key }}" }
+      - if: steps.cache.outputs.cache-hit != 'true'
+        env: { FILMS: "waveflow3d octo knot twin scent again flat" }
+        run: bash scripts/build.sh "$RUNNER_TEMP/build"
+  draw:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: { part: "${{ fromJSON(needs.build.outputs.parts) }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with: { path: bundle, key: "${{ needs.build.outputs.key }}", fail-on-cache-miss: true }
+      - run: "pip install -q --disable-pip-version-check --only-binary=:all: numpy==2.4.6 OpenEXR==3.5.5 pillow==12.3.0"
+      - run: time python3 scripts/draw_frames.py ${{ matrix.part.film }} ${{ matrix.part.size }} ${{ matrix.part.spp }} ${{ matrix.part.from }} ${{ matrix.part.to }} out/${{ matrix.part.film }} ${{ matrix.part.set }}
+      - uses: actions/upload-artifact@v4
+        with: { name: "${{ matrix.part.film }}-${{ matrix.part.from }}", path: out, retention-days: 2, compression-level: 0 }
+  save:
+    needs: draw
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: { contents: write }
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: out, merge-multiple: true }
+      # One commit with no history, one branch for each run.
+      - env: { T: "${{ github.token }}" }
+        run: |
+          cd out; git init -q -b claude/web-tests-frames-${{ github.run_number }}; git add .
+          git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -qm "Frames of run ${{ github.run_id }}"
+          git push -qf "https://x-access-token:$T@github.com/${{ github.repository }}" claude/web-tests-frames-${{ github.run_number }}

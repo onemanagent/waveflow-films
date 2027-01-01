@@ -1,0 +1,6 @@
+tint_r 0.008
+tint_g 0.008
+tint_b 0.009
+rough 0.4
+coat 1.0
+coat_rough 0.03

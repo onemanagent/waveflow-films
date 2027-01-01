@@ -21,10 +21,12 @@ sudo ldconfig
 git init -q "$work/src"
 git -C "$work/src" fetch -q --depth 1 https://github.com/anomalyco/bloodshot "$BLOODSHOT"
 git -C "$work/src" checkout -q FETCH_HEAD
-mkdir -p "$work/src/src/examples/flagship/waveflow3d"; cp "$here/films/waveflow3d/main.blood" "$work/src/src/examples/flagship/waveflow3d/"
+read -ra films <<<"${FILMS:-waveflow3d}"   # the first one names the bundle, the rest ride along
+for f in "${films[@]}"; do mkdir -p "$work/src/src/examples/flagship/$f"; cp "$here/films/$f/main.blood" "$work/src/src/examples/flagship/$f/"; done
 install -d -m 700 "$work/cache"
 export PATH="$work/ff/bin:$PATH" CC=clang-20 BLOOD_CC=/usr/bin/clang-20 WGPU_HOME="$work/wgpu" BLOOD_CACHE_DIR="$work/cache"
 cd "$work/src"
 bash scripts/install-toolchain.sh
-./scripts/bloodshot build waveflow3d
-bash "$here/scripts/pack.sh" "$work/src/target/waveflow3d" "$work/ff/bin/ffmpeg" "$work/oidn" "$here/bundle"
+for f in "${films[@]}"; do ./scripts/bloodshot build "$f"; done
+bash "$here/scripts/pack.sh" "$work/src/target/${films[0]}" "$work/ff/bin/ffmpeg" "$work/oidn" "$here/bundle"
+for f in "${films[@]:1}"; do cp "$work/src/target/$f" "$here/bundle/$f"; done
