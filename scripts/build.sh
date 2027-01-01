@@ -11,9 +11,11 @@ sudo apt-get install -qy --no-install-recommends clang-20 zlib1g-dev rsync unzip
 get() { curl -fsSL --retry 3 -o "$work/$3" "$1"; echo "$2  $work/$3" | sha256sum -c -; }
 get https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-gpl-shared-8.1.tar.xz e74164b65c9ea1487ace76af2c1ff7b3b1476bd4d62bd584b0fd986e0a8f3222 ff.tar.xz
 get https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip 95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a wgpu.zip
-mkdir -p "$work/ff" "$work/wgpu"
+get https://github.com/RenderKit/oidn/releases/download/v2.5.1/oidn-2.5.1.x86_64.linux.tar.gz 743c3e2aff8c220d5d70fe6cb970fb3d36f2702d2693c61d1d148e404cf37cd6 oidn.tgz
+mkdir -p "$work/ff" "$work/wgpu" "$work/oidn"
 tar -xJf "$work/ff.tar.xz" -C "$work/ff" --strip-components=1
 unzip -q "$work/wgpu.zip" -d "$work/wgpu"
+tar -xzf "$work/oidn.tgz" -C "$work/oidn" --strip-components=1
 for d in ff wgpu; do sudo cp -r "$work/$d/include/." /usr/local/include/; sudo cp -a "$work/$d"/lib/*.so* /usr/local/lib/; done
 sudo ldconfig
 git init -q "$work/src"
@@ -25,4 +27,4 @@ export PATH="$work/ff/bin:$PATH" CC=clang-20 BLOOD_CC=/usr/bin/clang-20 WGPU_HOM
 cd "$work/src"
 bash scripts/install-toolchain.sh
 ./scripts/bloodshot build waveflow3d
-bash "$here/scripts/pack.sh" "$work/src/target/waveflow3d" "$work/ff/bin/ffmpeg" "$here/bundle"
+bash "$here/scripts/pack.sh" "$work/src/target/waveflow3d" "$work/ff/bin/ffmpeg" "$work/oidn" "$here/bundle"

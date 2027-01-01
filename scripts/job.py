@@ -4,9 +4,9 @@ MATERIALS = {
     "planet": ["rock", "candy", "ice"], "showroom": ["gold", "chrome", "clay", "glossy"],
     "swarm": ["beads", "pearl", "metal"], "reveal": ["silk", "velvet", "satin"],
 }
-SIZES = {"draft": {"16:9": "640x360", "9:16": "360x640", "1:1": "480x480"}, "final": {"16:9": "1280x720", "9:16": "720x1280", "1:1": "960x960"}}
-SAMPLES = {"draft": 8, "final": 14}
-PARTS = {"draft": 1, "final": 4}
+SIZES = {"draft": {"16:9": "640x360", "9:16": "360x640", "1:1": "480x480"}, "final": {"16:9": "1920x1080", "9:16": "1080x1920", "1:1": "1440x1440"}}
+SAMPLES = {"draft": 8, "final": 16}
+PARTS = {"draft": 2, "final": 12}
 FRAMES = 120
 
 def read(raw):

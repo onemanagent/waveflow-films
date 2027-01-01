@@ -6,7 +6,7 @@ Draws Waveflow's 3D films. Waveflow starts the **Render** workflow with a job; G
 - `scripts/job.py`: the only values a job may have. The app's list is `src/core/film3d.ts` in the Waveflow module; keep both the same.
 - `scripts/clean_logo.py`: turns any SVG into plain filled shapes.
 - `scripts/build.sh`: builds the program once and packs it with its libraries. The result is cached until the film or the build changes.
-- `scripts/draw.sh`, `scripts/join.sh`: draw a range of frames, join the parts.
+- `scripts/draw.sh`, `scripts/clean.py`, `scripts/join.sh`: draw a range of frames, clean each one with [Open Image Denoise](https://github.com/RenderKit/oidn) (Apache-2.0), join the parts. A draft is 640x360; a final is 1920x1080 in 12 parts.
 
 ## A job
 
